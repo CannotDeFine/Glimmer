@@ -2182,8 +2182,7 @@ void check_owned_user_destroy(UserDestroyProbeOptions options) {
     std::cout << "owned_user_destroy modern=" << options.is_modern
               << " cached=" << options.is_cached << " extra=" << options.has_extra_reference
               << " caller=" << options.caller << " generations=3 exact_values=" << exact_values
-              << " tls_error=1"
-              << " priority_handoff=" << is_rejected << " checked_cleanup=1\n";
+              << " tls_error=1" << " priority_handoff=" << is_rejected << " checked_cleanup=1\n";
 }
 
 RuntimeDeviceResetFunction original_runtime_reset() {

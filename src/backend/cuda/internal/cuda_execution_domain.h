@@ -18,8 +18,8 @@ struct CudaExecutionDomainConfigurationDispatch {
     decltype(&cuCtxGetCacheConfig) get_cache{};
     decltype(&cuCtxSetCacheConfig) set_cache{};
     // Exact legacy ABI without taking a deprecated public declaration's address.
-    CUresult(CUDAAPI* get_shared)(CUsharedconfig*) {};
-    CUresult(CUDAAPI* set_shared)(CUsharedconfig) {};
+    CUresult(CUDAAPI* get_shared)(CUsharedconfig*){};
+    CUresult(CUDAAPI* set_shared)(CUsharedconfig){};
 };
 struct CudaExecutionDomainDispatch {
     decltype(&cuInit) initialize{};

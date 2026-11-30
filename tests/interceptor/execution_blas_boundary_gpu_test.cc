@@ -167,8 +167,7 @@ void descriptor(const Case& test) {
     std::cout << ",\"api\":" << quoted(p.is_vector ? "cublasSgemv_v2" : "cublasSgemmEx")
               << ",\"arguments\":[\"--probe\"," << quoted(p.id) << ",\"--mode\","
               << quoted(test.mode) << ",\"--pointers\"," << quoted(test.pointers)
-              << ",\"--start-gate\"]"
-              << ",\"metadata\":{\"transpose_a\":" << p.transpose_a
+              << ",\"--start-gate\"]" << ",\"metadata\":{\"transpose_a\":" << p.transpose_a
               << ",\"transpose_b\":" << p.transpose_b << ",\"type_a\":" << p.type_a
               << ",\"type_b\":" << p.type_b << ",\"type_c\":" << p.type_c << ",\"rows\":" << p.rows
               << ",\"columns\":" << p.columns << ",\"depth\":" << p.depth

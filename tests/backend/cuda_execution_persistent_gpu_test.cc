@@ -607,8 +607,8 @@ void inspect_shared_domain_input() {
 }
 
 struct SharedDomainTrace {
-    CUresult(CUDAAPI* original_get_shared)(CUsharedconfig*) {};
-    CUresult(CUDAAPI* original_set_shared)(CUsharedconfig) {};
+    CUresult(CUDAAPI* original_get_shared)(CUsharedconfig*){};
+    CUresult(CUDAAPI* original_set_shared)(CUsharedconfig){};
     unsigned int configuration_setters{};
     unsigned int context_queries{};
     struct Launch {
