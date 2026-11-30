@@ -1316,7 +1316,7 @@ struct CudaExecutionSession::Implementation {
         if (persistent.uses_sharded_host_retreat &&
             (!persistent.replace_sgemm || !persistent.workers ||
              persistent.kind != transform::PtxExecutionKind::kPreemptive ||
-             cuda_sgemm_sharded_image(persistent.gemm_tile_side).empty()))
+             !cuda_sgemm_is_built(persistent.gemm_tile_side, true)))
             throw std::invalid_argument("sharded retreat requires the supported GEMM provider");
         if (persistent.workers &&
             (persistent.workers > static_cast<unsigned int>(std::numeric_limits<int>::max()) ||
@@ -1339,8 +1339,10 @@ struct CudaExecutionSession::Implementation {
             throw std::invalid_argument("GEMM tile side requires supported replacement geometry");
         if (persistent.replace_sgemm &&
             (!persistent.workers || persistent.kind != transform::PtxExecutionKind::kPreemptive ||
-             cuda_sgemm_image(persistent.gemm_tile_side).empty() || !dispatch.device_attribute))
+             !cuda_sgemm_is_built(persistent.gemm_tile_side, false) || !dispatch.device_attribute))
             throw std::invalid_argument("persistent GEMM requires workers and compiled provider");
+        if (persistent.uses_portable_gemm_image && !persistent.replace_sgemm)
+            throw std::invalid_argument("portable GEMM image selection requires replacement");
         if (persistent.observes_block_completion &&
             (!persistent.workers || persistent.kind != transform::PtxExecutionKind::kPreemptive ||
              persistent.uses_workload_agnostic))
@@ -2309,15 +2311,45 @@ struct CudaExecutionSession::Implementation {
         return CUDA_SUCCESS;
     }
 
+    // The compiled provider images never change. Cache only pure CPU inventory,
+    // not context-bound SDK handles or session reservations. Validated
+    // configurations use the sharded layout only with tile side 32.
+    [[nodiscard]] static std::optional<std::size_t> sgemm_static_bytes(
+        CudaGemmArchitecture architecture, unsigned int side, bool is_sharded) noexcept {
+        const auto inspect = [&] {
+            return transform::inspect_ptx_static_storage(
+                is_sharded ? cuda_sgemm_sharded_image(side, architecture)
+                           : cuda_sgemm_image(side, architecture));
+        };
+        if (architecture == CudaGemmArchitecture::kSm80) {
+            if (is_sharded) {
+                static const auto bytes = inspect();
+                return bytes;
+            }
+            if (side == 32) {
+                static const auto bytes = inspect();
+                return bytes;
+            }
+            static const auto bytes = inspect();
+            return bytes;
+        }
+        if (is_sharded) {
+            static const auto bytes = inspect();
+            return bytes;
+        }
+        if (side == 32) {
+            static const auto bytes = inspect();
+            return bytes;
+        }
+        static const auto bytes = inspect();
+        return bytes;
+    }
+
     [[nodiscard]] CUresult prepare_sgemm() noexcept {
         if (!persistent.replace_sgemm || storage->gemm_ids.back()) return CUDA_SUCCESS;
         if (storage->has_gemm_preparation_attempt) return CUDA_ERROR_UNKNOWN;
-        const auto image = persistent.uses_sharded_host_retreat
-                               ? cuda_sgemm_sharded_image(persistent.gemm_tile_side)
-                               : cuda_sgemm_image(persistent.gemm_tile_side);
-        if (image.size() > limits.max_image_bytes - storage->image_bytes || !has_id_space ||
-            next_id > std::numeric_limits<std::uint64_t>::max() - 25)
-            return CUDA_ERROR_OUT_OF_MEMORY;
+        // The image depends on the device, so an unsupported device reports
+        // NOT_SUPPORTED before any image or id budget is evaluated.
         int major{}, minor{};
         auto status = invoke(dispatch.device_attribute, &major,
                              CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, native_device);
@@ -2327,23 +2359,18 @@ struct CudaExecutionSession::Implementation {
                             CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, native_device);
         if (is_faulted) return CUDA_ERROR_UNKNOWN;
         if (status != CUDA_SUCCESS) return status;
-        if (major != 7 || minor != 0) return CUDA_ERROR_NOT_SUPPORTED;
-        // The compiled provider image never changes. Cache only pure CPU
-        // inventory, not context-bound SDK handles or session reservations.
-        const auto static_bytes = [](unsigned int side, bool sharded) {
-            if (sharded) {
-                static const auto bytes =
-                    transform::inspect_ptx_static_storage(cuda_sgemm_sharded_image(32));
-                return bytes;
-            }
-            if (side == 32) {
-                static const auto bytes =
-                    transform::inspect_ptx_static_storage(cuda_sgemm_image(32));
-                return bytes;
-            }
-            static const auto bytes = transform::inspect_ptx_static_storage(cuda_sgemm_image(64));
-            return bytes;
-        }(persistent.gemm_tile_side, persistent.uses_sharded_host_retreat);
+        const auto architecture =
+            cuda_gemm_architecture(major, minor, persistent.uses_portable_gemm_image);
+        if (!architecture) return CUDA_ERROR_NOT_SUPPORTED;
+        const auto image = persistent.uses_sharded_host_retreat
+                               ? cuda_sgemm_sharded_image(persistent.gemm_tile_side, *architecture)
+                               : cuda_sgemm_image(persistent.gemm_tile_side, *architecture);
+        if (image.empty()) return CUDA_ERROR_NOT_SUPPORTED;
+        if (image.size() > limits.max_image_bytes - storage->image_bytes || !has_id_space ||
+            next_id > std::numeric_limits<std::uint64_t>::max() - 25)
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        const auto static_bytes = sgemm_static_bytes(*architecture, persistent.gemm_tile_side,
+                                                     persistent.uses_sharded_host_retreat);
         if (!static_bytes) return CUDA_ERROR_NOT_SUPPORTED;
         if (!reserve_static(*static_bytes, storage->gemm_static_bytes))
             return CUDA_ERROR_OUT_OF_MEMORY;

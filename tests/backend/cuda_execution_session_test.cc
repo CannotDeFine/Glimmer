@@ -249,7 +249,7 @@ CUresult CUDAAPI load_module(CUmodule* module, const void* source) {
     }
     const std::string_view image(static_cast<const char*>(source));
     if (state.uses_multiple_kinds) state.loaded_ptx = image;
-    if (state.is_sgemm && image == cuda_sgemm_image()) {
+    if (state.is_sgemm && image == cuda_sgemm_image(64, CudaGemmArchitecture::kSm70)) {
         ++state.gemm_loads;
         if (!state.returns_null_module &&
             (state.module_status == CUDA_SUCCESS || state.returns_partial_module))
@@ -1689,7 +1689,7 @@ Value lt_split_argument(std::size_t offset) {
     return value;
 }
 void owned_lt_split_k_selection_and_resume() {
-    if (cuda_sgemm_image().empty()) return;
+    if (!cuda_sgemm_is_built(64, false)) return;
     for (const int depth : {768, 3072}) {
         LtSplitOwner owner({.depth = depth});
         const auto handle = owner.problem.descriptors.handle;
@@ -1760,7 +1760,7 @@ void owned_lt_split_k_selection_and_resume() {
 }
 
 void owned_lt_split_k_fallback_and_provenance() {
-    if (cuda_sgemm_image().empty()) return;
+    if (!cuda_sgemm_is_built(64, false)) return;
     for (unsigned int mode = 0; mode < 18; ++mode) {
         LtSplitOwner owner({.depth = mode == 17 ? 1536 : 768,
                             .version = mode == 0 ? std::size_t{120605} : std::size_t{120604}});
@@ -1865,7 +1865,7 @@ void owned_lt_split_k_fallback_and_provenance() {
     }
 }
 void owned_lt_split_k_cancellation_and_abi_rejection() {
-    if (cuda_sgemm_image().empty()) return;
+    if (!cuda_sgemm_is_built(64, false)) return;
     {
         LtSplitOwner owner({});
         const std::weak_ptr<const void> lifetime = owner.metadata;
@@ -2479,7 +2479,7 @@ void workspace_mutation_failure_never_replays() {
            "known handle ownership permits one ordinary destruction after configuration failure");
 }
 void private_workspace_and_sm_policy_selection() {
-    if (cuda_sgemm_image().empty()) return;
+    if (!cuda_sgemm_is_built(64, false)) return;
     for (unsigned int mode = 0; mode < 5; ++mode) {
         state = {};
         state.is_sgemm = true;
@@ -2541,8 +2541,9 @@ void private_workspace_and_sm_policy_selection() {
     }
 }
 void owned_persistent_sgemm_selection_and_resume() {
-    if (cuda_sgemm_image().empty()) return;
-    const auto static_bytes = glimmer::transform::inspect_ptx_static_storage(cuda_sgemm_image());
+    if (!cuda_sgemm_is_built(64, false)) return;
+    const auto static_bytes = glimmer::transform::inspect_ptx_static_storage(
+        cuda_sgemm_image(64, CudaGemmArchitecture::kSm70));
     for (unsigned int mode = 0; mode < 18; ++mode) {
         state = {};
         state.is_sgemm = true;
@@ -2552,8 +2553,9 @@ void owned_persistent_sgemm_selection_and_resume() {
         const auto handle = session.create_blas();
         blas_success(handle);
         expect(state.gemm_loads == 1 && state.configured_functions.size() == 25 &&
-                   session.snapshot().image_bytes == cuda_sgemm_image().size() && static_bytes &&
-                   session.snapshot().device_bytes == private_bytes + *static_bytes,
+                   session.snapshot().image_bytes ==
+                       cuda_sgemm_image(64, CudaGemmArchitecture::kSm70).size() &&
+                   static_bytes && session.snapshot().device_bytes == private_bytes + *static_bytes,
                "one charged private module with twenty-four unchanged and one split-K ABI");
         const auto a = session.allocate(std::size_t{72} * 72 * sizeof(float));
         const auto b = session.allocate(std::size_t{72} * 72 * sizeof(float));
@@ -2813,7 +2815,7 @@ Value input_gradient_argument(std::size_t offset) {
     return value;
 }
 void owned_input_gradient_split_k_and_resume() {
-    if (cuda_sgemm_image().empty()) return;
+    if (!cuda_sgemm_is_built(64, false)) return;
     for (const bool extended : {false, true}) {
         InputGradientOwner owner({.is_extended = extended});
         // GemmEx's raw coefficient bytes, not the convenience SGEMM floats,
@@ -2880,7 +2882,7 @@ void owned_input_gradient_split_k_and_resume() {
     }
 }
 void owned_input_gradient_version_and_existing_routes() {
-    if (cuda_sgemm_image().empty()) return;
+    if (!cuda_sgemm_is_built(64, false)) return;
     for (const bool extended : {false, true}) {
         for (unsigned int mode = 0; mode < 5; ++mode) {
             InputGradientOwner owner({.is_extended = extended, .has_version = mode != 0});
@@ -3016,7 +3018,7 @@ void owned_input_gradient_version_and_existing_routes() {
     }
 }
 void owned_input_gradient_cancellation_abi_and_callbacks() {
-    if (cuda_sgemm_image().empty()) return;
+    if (!cuda_sgemm_is_built(64, false)) return;
     for (const bool extended : {false, true}) {
         {
             InputGradientOwner owner({.is_extended = extended});
@@ -3170,7 +3172,7 @@ void owned_gemm_ex_raw_scalars_and_native_status() {
 }
 
 void owned_persistent_gemm_ex_selection_and_resume() {
-    if (cuda_sgemm_image().empty()) return;
+    if (!cuda_sgemm_is_built(64, false)) return;
     for (unsigned int format = 0; format < 3; ++format) {
         for (unsigned int mode = 0; mode < 18; ++mode) {
             state = {};
@@ -3380,7 +3382,7 @@ void owned_strided_gemm_ex_native_hulls_and_status(bool uses_classic_api = false
 }
 
 void owned_strided_gemm_ex_persistent_mapping_and_resume(bool uses_classic_api = false) {
-    if (cuda_sgemm_image().empty()) return;
+    if (!cuda_sgemm_is_built(64, false)) return;
     for (unsigned int format = 0; format < 3; ++format) {
         if (uses_classic_api && format != 0) continue;
         for (unsigned int mode = 0; mode < 18; ++mode) {

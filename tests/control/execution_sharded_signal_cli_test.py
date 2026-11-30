@@ -44,6 +44,23 @@ def run_service(binary, directory, arguments, expected):
         raise ValueError(f"selection or cleanup differs: {content}")
 
 
+def expect_rejected(binary, directory, arguments, message):
+    result = subprocess.run([str(binary), "--socket", str(directory / "service.sock"), *arguments],
+                            capture_output=True, text=True, timeout=5, check=False)
+    if result.returncode != 1 or message not in result.stdout + result.stderr:
+        raise ValueError(f"{arguments} was not rejected with {message!r}: "
+                         f"{result.stdout}{result.stderr}")
+
+
+def check_portable_image(binary, directory, replacement, provider):
+    expect_rejected(binary, directory, ["--portable-gemm-image"],
+                    "Portable GEMM image selection requires private GEMM replacement")
+    expect_rejected(binary, directory, ["--portable-gemm-image", "--portable-gemm-image"],
+                    "Duplicate portable GEMM image selection")
+    if provider:
+        run_service(binary, directory, [*replacement, "--portable-gemm-image"], "false")
+
+
 def main():
     binary = Path(sys.argv[1]).resolve(strict=True)
     provider = sys.argv[2].upper() in {"ON", "TRUE", "YES", "1"}
@@ -60,6 +77,7 @@ def main():
                                     capture_output=True, text=True, timeout=5, check=False)
             if result.returncode != 1 or "compiled sharded provider" not in result.stdout + result.stderr:
                 raise ValueError("unavailable provider did not reject the selection")
+        check_portable_image(binary, directory, replacement, provider)
     print("Official service selection and cleanup passed without CUDA work")
     return 0
 

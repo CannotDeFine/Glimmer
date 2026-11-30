@@ -59,41 +59,51 @@ if(GLIMMER_BUILD_CUDA_PERSISTENT_GEMM)
     if(NOT CUDAToolkit_NVCC_EXECUTABLE)
         message(FATAL_ERROR "The private CUTLASS provider requires installed nvcc")
     endif()
-    foreach(gemm_tile_side IN ITEMS 64 32)
-        if(gemm_tile_side EQUAL 64)
-            set(gemm_stem "cuda_sgemm")
+    # One embedded PTX image per supported device architecture. The SM70 stems
+    # keep their original names; SM80 images add an "_sm80" suffix.
+    foreach(gemm_architecture IN ITEMS 70 80)
+        if(gemm_architecture EQUAL 70)
+            set(gemm_architecture_suffix "")
         else()
-            set(gemm_stem "cuda_sgemm_tile32")
+            set(gemm_architecture_suffix "_sm${gemm_architecture}")
         endif()
-        foreach(gemm_signal_layout IN ITEMS 0 1)
-            if(gemm_signal_layout AND NOT gemm_tile_side EQUAL 32)
-                continue()
-            endif()
-            if(gemm_signal_layout)
-                set(gemm_image_stem "${gemm_stem}_sharded")
+        foreach(gemm_tile_side IN ITEMS 64 32)
+            if(gemm_tile_side EQUAL 64)
+                set(gemm_stem "cuda_sgemm")
             else()
-                set(gemm_image_stem "${gemm_stem}")
+                set(gemm_stem "cuda_sgemm_tile32")
             endif()
-            add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${gemm_image_stem}_ptx.inc"
-                COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}" --ptx --std=c++17
-                    --gpu-architecture=compute_70 --expt-relaxed-constexpr
-                    "-DGLIMMER_GEMM_TILE_SIDE=${gemm_tile_side}"
-                    "-DGLIMMER_GEMM_SHARDED_SIGNAL=${gemm_signal_layout}"
-                    -I "${PROJECT_SOURCE_DIR}/3rdparty/cutlass/include"
-                    -o "${CMAKE_CURRENT_BINARY_DIR}/${gemm_image_stem}.ptx"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/cuda_persistent_sgemm.cu"
-                COMMAND "${CMAKE_COMMAND}"
-                    "-DINPUT=${CMAKE_CURRENT_BINARY_DIR}/${gemm_image_stem}.ptx"
-                    "-DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/${gemm_image_stem}_ptx.inc"
-                    -P "${PROJECT_SOURCE_DIR}/cmake/EmbedCudaPtx.cmake"
-                DEPENDS cuda_persistent_sgemm.cu internal/cuda_gemm_block_completion.cuh
-                    internal/cuda_gemm_geometry.h internal/cuda_gemm_signal_layout.h
-                    "${PROJECT_SOURCE_DIR}/cmake/EmbedCudaPtx.cmake"
-                    glimmer_verify_cutlass
-                BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/${gemm_image_stem}.ptx"
-                VERBATIM)
-            target_sources(glimmer_cuda_backend PRIVATE
-                "${CMAKE_CURRENT_BINARY_DIR}/${gemm_image_stem}_ptx.inc")
+            foreach(gemm_signal_layout IN ITEMS 0 1)
+                if(gemm_signal_layout AND NOT gemm_tile_side EQUAL 32)
+                    continue()
+                endif()
+                if(gemm_signal_layout)
+                    set(gemm_image_stem "${gemm_stem}_sharded${gemm_architecture_suffix}")
+                else()
+                    set(gemm_image_stem "${gemm_stem}${gemm_architecture_suffix}")
+                endif()
+                add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${gemm_image_stem}_ptx.inc"
+                    COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}" --ptx --std=c++17
+                        --gpu-architecture=compute_${gemm_architecture} --expt-relaxed-constexpr
+                        "-DGLIMMER_GEMM_ARCH=${gemm_architecture}"
+                        "-DGLIMMER_GEMM_TILE_SIDE=${gemm_tile_side}"
+                        "-DGLIMMER_GEMM_SHARDED_SIGNAL=${gemm_signal_layout}"
+                        -I "${PROJECT_SOURCE_DIR}/3rdparty/cutlass/include"
+                        -o "${CMAKE_CURRENT_BINARY_DIR}/${gemm_image_stem}.ptx"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/cuda_persistent_sgemm.cu"
+                    COMMAND "${CMAKE_COMMAND}"
+                        "-DINPUT=${CMAKE_CURRENT_BINARY_DIR}/${gemm_image_stem}.ptx"
+                        "-DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/${gemm_image_stem}_ptx.inc"
+                        -P "${PROJECT_SOURCE_DIR}/cmake/EmbedCudaPtx.cmake"
+                    DEPENDS cuda_persistent_sgemm.cu internal/cuda_gemm_block_completion.cuh
+                        internal/cuda_gemm_geometry.h internal/cuda_gemm_signal_layout.h
+                        "${PROJECT_SOURCE_DIR}/cmake/EmbedCudaPtx.cmake"
+                        glimmer_verify_cutlass
+                    BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/${gemm_image_stem}.ptx"
+                    VERBATIM)
+                target_sources(glimmer_cuda_backend PRIVATE
+                    "${CMAKE_CURRENT_BINARY_DIR}/${gemm_image_stem}_ptx.inc")
+            endforeach()
         endforeach()
     endforeach()
     target_include_directories(glimmer_cuda_backend PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
@@ -435,10 +445,19 @@ if(BUILD_TESTING)
             # Ordinary entries pack no witness, so their launch buffers end unaligned.
             add_test(NAME glimmer_backend_cuda_gemm_ordinary_gpu_test
                 COMMAND glimmer_backend_cuda_gemm_block_completion_gpu_test --ordinary)
+            # On 8.0 these select the compute_70 image; on 7.0 both images are the same.
+            add_test(NAME glimmer_backend_cuda_gemm_portable_gpu_test
+                COMMAND glimmer_backend_cuda_gemm_block_completion_gpu_test
+                    --observed --portable-gemm-image)
+            add_test(NAME glimmer_backend_cuda_gemm_architecture_gpu_test
+                COMMAND glimmer_backend_cuda_gemm_block_completion_gpu_test
+                    --compare-architectures)
             set_tests_properties(glimmer_backend_cuda_gemm_block_completion_gpu_test
                 glimmer_backend_cuda_gemm_sharded_gpu_test
                 glimmer_backend_cuda_gemm_sharded_shared_gpu_test
-                glimmer_backend_cuda_gemm_ordinary_gpu_test PROPERTIES TIMEOUT 150)
+                glimmer_backend_cuda_gemm_ordinary_gpu_test
+                glimmer_backend_cuda_gemm_portable_gpu_test
+                glimmer_backend_cuda_gemm_architecture_gpu_test PROPERTIES TIMEOUT 150)
         endif()
         glimmer_add_test_program(glimmer_backend_cuda_execution_blas_gpu_test
             SOURCES "${PROJECT_SOURCE_DIR}/tests/backend/cuda_execution_blas_gpu_test.cc"

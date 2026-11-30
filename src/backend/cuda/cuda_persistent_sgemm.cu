@@ -10,6 +10,9 @@
 #ifndef GLIMMER_GEMM_SHARDED_SIGNAL
 #define GLIMMER_GEMM_SHARDED_SIGNAL 0
 #endif
+#ifndef GLIMMER_GEMM_ARCH
+#define GLIMMER_GEMM_ARCH 70
+#endif
 
 #include <type_traits>
 
@@ -18,7 +21,20 @@ constexpr int kGemmTileSide = GLIMMER_GEMM_TILE_SIDE;
 constexpr int kGemmWarpSide = kGemmTileSide / 2;
 constexpr int kGemmTileElements = kGemmTileSide * kGemmTileSide;
 static_assert(glimmer::backend::cuda::cuda_gemm_tile_side_is_valid(kGemmTileSide));
+static_assert(GLIMMER_GEMM_ARCH == 70 || GLIMMER_GEMM_ARCH == 80);
 using glimmer::backend::cuda::GemmBlockCompletion;
+
+// The SM80 image stages FP32 operands with cp.async, which copies at least
+// four bytes. Alignment-1 FP16 operands keep the two-stage register mainloop.
+// Both mainloops drain their copies and synchronize before returning, so a
+// claimed tile never leaves shared-memory traffic behind for the next claim.
+template <typename Element>
+inline constexpr bool kUsesAsyncCopy = GLIMMER_GEMM_ARCH == 80 && sizeof(Element) >= 4;
+template <typename Element>
+using GemmArch =
+    std::conditional_t<kUsesAsyncCopy<Element>, cutlass::arch::Sm80, cutlass::arch::Sm70>;
+template <typename Element>
+inline constexpr int kGemmStages = kUsesAsyncCopy<Element> ? 3 : 2;
 
 __device__ int* tile_coordinate() {
     __shared__ int coordinate[2];
@@ -70,11 +86,14 @@ __device__ void compute(Matrices<Element, Result> matrices, int rows, int column
     using Output = cutlass::epilogue::thread::LinearCombination<Result, 1, float, float>;
     using Gemm = cutlass::gemm::device::Gemm<
         Element, LayoutA, Element, LayoutB, Result, Row, float, cutlass::arch::OpClassSimt,
-        cutlass::arch::Sm70, cutlass::gemm::GemmShape<kGemmTileSide, kGemmTileSide, 8>,
+        GemmArch<Element>, cutlass::gemm::GemmShape<kGemmTileSide, kGemmTileSide, 8>,
         cutlass::gemm::GemmShape<kGemmWarpSide, kGemmWarpSide, 8>,
-        cutlass::gemm::GemmShape<1, 1, 1>, Output, PersistentSwizzle, 2>;
+        cutlass::gemm::GemmShape<1, 1, 1>, Output, PersistentSwizzle, kGemmStages<Element>>;
     using Kernel = typename Gemm::GemmKernel;
     static_assert(Kernel::kThreadCount == 128);
+    // Three stages select the cp.async multistage mainloop; two select the
+    // register-pipelined one, which itself requires exactly two stages.
+    static_assert(Kernel::Mma::kStages == kGemmStages<Element>);
     __shared__ typename Kernel::SharedStorage shared;
     __shared__ unsigned long long tile;
     const int tile_rows = (columns + kGemmTileSide - 1) / kGemmTileSide;
@@ -231,12 +250,13 @@ struct LtMma {
     using Output = cutlass::epilogue::thread::LinearCombination<float, 1, float, float>;
     using Gemm = cutlass::gemm::device::Gemm<
         Element, LayoutA, Element, LayoutB, float, Row, float, cutlass::arch::OpClassSimt,
-        cutlass::arch::Sm70, cutlass::gemm::GemmShape<kGemmTileSide, kGemmTileSide, 8>,
+        GemmArch<Element>, cutlass::gemm::GemmShape<kGemmTileSide, kGemmTileSide, 8>,
         cutlass::gemm::GemmShape<kGemmWarpSide, kGemmWarpSide, 8>,
         cutlass::gemm::GemmShape<1, 1, 1>, Output,
-        cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<1>, 2>;
+        cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<1>, kGemmStages<Element>>;
     using Kernel = typename Gemm::GemmKernel;
     using Mma = typename Kernel::Mma;
+    static_assert(Mma::kStages == kGemmStages<Element>);
 };
 template <typename Element>
 struct LtShared {

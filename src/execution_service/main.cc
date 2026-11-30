@@ -278,7 +278,8 @@ int main(int argc, char** argv) {
                    "[--max-pending-requests N] "
                    "[--enable-nccl] "
                    "[--persistent-workers N] [--replace-gemm|--replace-sgemm] "
-                   "[--gemm-tile-side 32|64] [--experimental-sharded-gemm-signal] "
+                   "[--gemm-tile-side 32|64] [--portable-gemm-image] "
+                   "[--experimental-sharded-gemm-signal] "
                    "[--exit-when-idle] "
                    "[--scheduler "
                    "priority|naive|profile|workload-agnostic|workload-aware|priority-space-share] "
@@ -329,6 +330,14 @@ int main(int argc, char** argv) {
         }
         if (option == "--replace-sgemm" || option == "--replace-gemm") {
             config.persistent.replace_sgemm = true;
+            continue;
+        }
+        if (option == "--portable-gemm-image") {
+            if (config.persistent.uses_portable_gemm_image) {
+                spdlog::error("Duplicate portable GEMM image selection");
+                return EXIT_FAILURE;
+            }
+            config.persistent.uses_portable_gemm_image = true;
             continue;
         }
         if (option == "--experimental-sharded-gemm-signal") {
@@ -852,7 +861,7 @@ int main(int argc, char** argv) {
         (!config.persistent.replace_sgemm || !config.persistent.workers || !has_gemm_tile_side ||
          config.persistent.gemm_tile_side != 32 || config.uses_original_kernels ||
          config.persistent.kind != glimmer::transform::PtxExecutionKind::kPreemptive ||
-         glimmer::backend::cuda::cuda_sgemm_sharded_image(32).empty())) {
+         !glimmer::backend::cuda::cuda_sgemm_is_built(32, true))) {
         spdlog::error(
             "Sharded GEMM signal requires private replacement, explicit tile side 32, "
             "preemptive workers and the compiled sharded provider");
@@ -877,9 +886,13 @@ int main(int argc, char** argv) {
     }
     if (config.persistent.replace_sgemm &&
         (!config.persistent.workers ||
-         glimmer::backend::cuda::cuda_sgemm_image(config.persistent.gemm_tile_side).empty())) {
+         !glimmer::backend::cuda::cuda_sgemm_is_built(config.persistent.gemm_tile_side, false))) {
         spdlog::error(
             "SGEMM replacement requires explicit workers and the compiled CUTLASS provider");
+        return EXIT_FAILURE;
+    }
+    if (config.persistent.uses_portable_gemm_image && !config.persistent.replace_sgemm) {
+        spdlog::error("Portable GEMM image selection requires private GEMM replacement");
         return EXIT_FAILURE;
     }
     if (config.uses_nccl && config.transport.max_peers >= 64) {

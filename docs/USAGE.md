@@ -188,13 +188,21 @@ arbitrary framework support from building the frontend. Cooperative kernel modes
 and library replacements need additional, workload-specific qualification;
 the default launch-admission quick start does not enable them.
 
+The private GEMM replacement (`--replace-gemm`) loads an image built for the
+service's device: compute capability 7.0 or 8.0. Any other device is rejected
+when the provider is prepared, before a provider kernel is launched. On 8.0,
+`--portable-gemm-image` loads the 7.0 image instead, for comparing the two
+images on the same device; it requires `--replace-gemm` and has no effect on
+7.0. The 8.0 image has passed the provider's correctness and retreat tests on
+an A100; its performance and whole-device participation are unmeasured.
+
 For an experimental private GEMM signal layout, add
 `--experimental-sharded-gemm-signal` to the execution service along with
 `--replace-gemm`, `--gemm-tile-side 32`, and `--persistent-workers N`, where
 `N` is positive. Preemptive kernel mode is required. Startup rejects an
 unavailable compiled provider or incompatible settings. The provider checks
-for SM70 hardware during preparation, before launching a provider kernel;
-service readiness alone does not establish device compatibility. This selection
+the device during preparation, before launching a provider kernel; service
+readiness alone does not establish device compatibility. This selection
 is fixed for the service's private GEMM sessions and cannot be changed per
 client. It adds 32 mapped-host signal words, spaced 64 bytes apart, per command
 slot, within the existing private-host memory budget. Other execution paths

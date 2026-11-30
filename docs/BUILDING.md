@@ -130,7 +130,7 @@ Additional options are deliberately independent:
 | `GLIMMER_CUDNN_ROOT` | Explicit installed cuDNN SDK root; requires the CUDA backend. SDK ABI and operation coverage must match the workload. |
 | `GLIMMER_NCCL_ROOT` | Explicit installed NCCL SDK root; requires the CUDA backend. |
 | `GLIMMER_ENABLE_NCCL_EXECUTION` | Enables NCCL execution routes; requires the NCCL root and both execution targets. Runtime activation is separate. |
-| `GLIMMER_BUILD_CUDA_PERSISTENT_GEMM` | Builds the private SM70 CUTLASS provider; requires the CUDA backend, pinned CUTLASS submodule and `nvcc`. Not a generic GPU-architecture option. |
+| `GLIMMER_BUILD_CUDA_PERSISTENT_GEMM` | Builds the private CUTLASS GEMM provider for compute capabilities 7.0 and 8.0; requires the CUDA backend, pinned CUTLASS submodule and `nvcc`. Other devices are rejected at preparation. Not a generic GPU-architecture option. |
 | `GLIMMER_BUILD_GEMM_COMPARISON` | Builds the separate diagnostic GEMM comparison target; requires pinned CUTLASS and is not required for either frontend. |
 
 ## Other build configurations

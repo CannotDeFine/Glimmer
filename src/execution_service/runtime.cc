@@ -1018,10 +1018,12 @@ struct ExecutionService::Implementation {
         if (config.persistent.replace_sgemm &&
             config.persistent.kind != transform::PtxExecutionKind::kPreemptive)
             throw std::invalid_argument("private GEMM replacement requires preemptive mode");
+        if (config.persistent.uses_portable_gemm_image && !config.persistent.replace_sgemm)
+            throw std::invalid_argument("portable GEMM image selection requires replacement");
         if (config.persistent.uses_sharded_host_retreat &&
             (!config.persistent.replace_sgemm || !config.persistent.workers ||
              config.persistent.kind != transform::PtxExecutionKind::kPreemptive ||
-             cuda_sgemm_sharded_image(config.persistent.gemm_tile_side).empty() ||
+             !cuda_sgemm_is_built(config.persistent.gemm_tile_side, true) ||
              !config.session_limits.submissions.max_commands ||
              config.session_limits.submissions.max_commands >
                  config.session_limits.max_private_host_bytes /

@@ -3512,7 +3512,7 @@ void sharded_signal_configuration(const std::string& path) {
     constexpr auto per_slot = kPersistentProgressHostSlotBytes + kGemmSignalSlotBytes;
     config.session_limits.max_private_host_bytes =
         config.session_limits.submissions.max_commands * per_slot;
-    if (!cuda_sgemm_sharded_image(32).empty()) {
+    if (cuda_sgemm_is_built(32, true)) {
         ExecutionService valid(config, kDispatch);
         expect(!native.driver_initializations && !native.context_creates,
                "bounded trusted shard configuration is admitted without native work");

@@ -21,38 +21,77 @@ constexpr std::array<std::string_view, 25> kNames{
     "glimmer_owned_sgemm_nn_split_k"};
 constexpr std::array<std::string_view, 3> kLtNames{
     "glimmer_owned_lt_sgemm", "glimmer_owned_lt_hgemm", "glimmer_owned_lt_hsgemm"};
+constexpr std::array kArchitectures{CudaGemmArchitecture::kSm70, CudaGemmArchitecture::kSm80};
+
+// The fake device the provider queries. Sessions reset State, not this target.
+struct DeviceTarget {
+    int major{7}, minor{0};
+    bool is_portable{};
+};
+DeviceTarget target;
+
+std::string_view family_image(unsigned int side, bool sharded, CudaGemmArchitecture architecture) {
+    return sharded ? cuda_sgemm_sharded_image(side, architecture)
+                   : cuda_sgemm_image(side, architecture);
+}
+// Declaration text up to the closing parenthesis: name and complete parameter list.
+std::string_view entry_signature(std::string_view image, std::string_view entry) {
+    const auto begin = image.find(entry);
+    expect(begin != std::string_view::npos, "GEMM provider entry exists");
+    const auto end = image.find(')', begin);
+    expect(end != std::string_view::npos, "GEMM provider entry declares its parameters");
+    return image.substr(begin, end - begin + 1);
+}
 
 void retreat_load_contract() {
-    for (const auto& [side, sharded] :
-         {std::pair{32U, false}, std::pair{64U, false}, std::pair{32U, true}}) {
-        const auto image = sharded ? cuda_sgemm_sharded_image(side) : cuda_sgemm_image(side);
-        expect(!image.empty(), "each supported GEMM tile family has an image");
-        const auto check_entries = [&](const auto& names) {
-            for (const auto name : names) {
-                for (const bool observes : {false, true}) {
-                    const auto entry = std::string{".visible .entry "} + std::string{name} +
-                                       (observes ? "_observed(" : "(");
-                    const auto begin = image.find(entry);
-                    expect(begin != std::string_view::npos, "GEMM provider entry exists");
-                    const auto next = image.find(".visible .entry ", begin + entry.size());
-                    const auto body = image.substr(begin, next - begin);
-                    expect(body.find("ld.acquire.sys.global.u32") != std::string_view::npos,
-                           "each GEMM entry acquires the system-visible retreat flag");
+    for (const auto architecture : kArchitectures) {
+        const auto* expected_target =
+            architecture == CudaGemmArchitecture::kSm80 ? ".target sm_80" : ".target sm_70";
+        for (const auto& [side, sharded] :
+             {std::pair{32U, false}, std::pair{64U, false}, std::pair{32U, true}}) {
+            const auto image = family_image(side, sharded, architecture);
+            const auto portable = family_image(side, sharded, CudaGemmArchitecture::kSm70);
+            expect(!image.empty(), "each supported GEMM tile family has an image");
+            expect(image.find(expected_target) != std::string_view::npos,
+                   "each image targets exactly its device architecture");
+            const auto check_entries = [&](const auto& names) {
+                for (const auto name : names) {
+                    for (const bool observes : {false, true}) {
+                        const auto entry = std::string{".visible .entry "} + std::string{name} +
+                                           (observes ? "_observed(" : "(");
+                        const auto begin = image.find(entry);
+                        expect(begin != std::string_view::npos, "GEMM provider entry exists");
+                        const auto next = image.find(".visible .entry ", begin + entry.size());
+                        const auto body = image.substr(begin, next - begin);
+                        expect(body.find("ld.acquire.sys.global.u32") != std::string_view::npos,
+                               "each GEMM entry acquires the system-visible retreat flag");
+                        expect(entry_signature(image, entry) == entry_signature(portable, entry),
+                               "every architecture keeps the exact private parameter ABI");
+                    }
                 }
-            }
-        };
-        check_entries(kNames);
-        check_entries(kLtNames);
+            };
+            check_entries(kNames);
+            check_entries(kLtNames);
+        }
+        expect(cuda_sgemm_sharded_image(64, architecture).empty() &&
+                   cuda_sgemm_sharded_image(32, architecture) != cuda_sgemm_image(32, architecture),
+               "the sharded layout has a distinct, explicitly supported image");
     }
-    expect(cuda_sgemm_sharded_image(64).empty() &&
-               cuda_sgemm_sharded_image(32) != cuda_sgemm_image(32),
-           "the sharded layout has a distinct, explicitly supported image");
+    for (const auto& [side, sharded] :
+         {std::pair{32U, false}, std::pair{64U, false}, std::pair{32U, true}})
+        expect(family_image(side, sharded, CudaGemmArchitecture::kSm70) !=
+                       family_image(side, sharded, CudaGemmArchitecture::kSm80) &&
+                   cuda_sgemm_is_built(side, sharded),
+               "each family is built for every architecture with distinct code");
+    expect(!cuda_sgemm_is_built(64, true) && !cuda_sgemm_is_built(16, false),
+           "unsupported families are never reported as built");
 }
 struct State {
     std::array<FakeFunction, kNames.size()> functions{};
     bool observes{}, is_batched{}, has_bad_metadata{}, uses_sharded_host_retreat{};
     unsigned int lookups{}, launches{}, native_calls{};
     std::array<int, 4> handles{};
+    unsigned int capability_queries{}, module_loads{};
     std::array<cudaStream_t, 4> blas_streams{};
     std::size_t handle_count{};
     CUdeviceptr completed{}, counter{}, retreat{}, generic_retreat{};
@@ -81,13 +120,21 @@ std::uint32_t& completion_word() {
     return mapped_word(state.completed);
 }
 
+std::string_view selected_image() {
+    const auto architecture =
+        cuda_gemm_architecture(target.major, target.minor, target.is_portable);
+    if (!architecture.has_value()) {
+        expect(false, "only a qualified device target loads a provider image");
+        return {};
+    }
+    return family_image(state.tile_side, state.uses_sharded_host_retreat, *architecture);
+}
+
 CudaSessionDispatch dispatch() {
     auto sdk = session_dispatch();
     sdk.module_load = [](CUmodule* output, const void* image) {
-        const auto selected = state.uses_sharded_host_retreat
-                                  ? cuda_sgemm_sharded_image(state.tile_side)
-                                  : cuda_sgemm_image(state.tile_side);
-        expect(image == selected.data(),
+        ++state.module_loads;
+        expect(image == selected_image().data(),
                "native module intake uses this Session's exact selected immutable image");
         return glimmer::test::cuda_domain::module_load(output, image);
     };
@@ -106,7 +153,9 @@ CudaSessionDispatch dispatch() {
         expect(attribute == CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR ||
                    attribute == CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
                "provider queries only its qualified target");
-        *output = attribute == CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR ? 7 : 0;
+        ++state.capability_queries;
+        *output =
+            attribute == CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR ? target.major : target.minor;
         return CUDA_SUCCESS;
     };
     sdk.function_get = [](CUfunction* output, CUmodule module, const char* name) {
@@ -277,6 +326,7 @@ void run(bool observes, bool is_batched, unsigned int tile_side = 64,
     settings.gemm_tile_side = tile_side;
     settings.observes_block_completion = observes;
     settings.uses_sharded_host_retreat = uses_sharded_host_retreat;
+    settings.uses_portable_gemm_image = target.is_portable;
     CudaExecutionSession session({1, 99}, 101, dispatch(), limits(1000), settings);
     success(session.initialize(0));
     const auto handle = session.create_blas();
@@ -461,7 +511,7 @@ void invalid_geometry() {
         } catch (const std::invalid_argument&) {
             rejected = true;
         }
-        expect(rejected && driver.context_creates == 0 && cuda_sgemm_image(side).empty(),
+        expect(rejected && driver.context_creates == 0 && !cuda_sgemm_is_built(side, false),
                "unsupported tile families reject before SDK ownership");
     }
     {
@@ -483,7 +533,8 @@ void invalid_geometry() {
             cuda_gemm_matrix_tiles(UINT64_MAX, UINT64_MAX, 32) == 0 &&
             cuda_gemm_matrix_tiles(1, 1, 0) == 0 &&
             cuda_gemm_matrix_tiles(0, UINT64_MAX, 64) == 0 &&
-            cuda_sgemm_image(32) != cuda_sgemm_image(64),
+            cuda_sgemm_image(32, CudaGemmArchitecture::kSm70) !=
+                cuda_sgemm_image(64, CudaGemmArchitecture::kSm70),
         "family geometry has checked counts and distinct immutable code, never wrapped progress");
 }
 void pool_budget() {
@@ -912,22 +963,71 @@ void invalid_metadata() {
     expect(::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
            "wrong appended pointer width rejects before original SDK or compute entry");
 }
+CudaSessionBlasResult prepare_on(DeviceTarget device, std::size_t max_image_bytes) {
+    driver = {};
+    state = {};
+    target = device;
+    CudaSessionPersistentConfig settings{320};
+    settings.replace_sgemm = true;
+    settings.uses_portable_gemm_image = device.is_portable;
+    auto budget = limits(1000);
+    budget.max_image_bytes = max_image_bytes;
+    CudaExecutionSession session({1, 99}, 101, dispatch(), budget, settings);
+    success(session.initialize(0));
+    const auto handle = session.create_blas();
+    if (handle.status == CUDA_SUCCESS)
+        expect(session.destroy_blas(handle.id).status == CUDA_SUCCESS, "retire owned BLAS handle");
+    success(session.shutdown());
+    expect(!driver.live_resources(), "provider preparation leaves no native owners");
+    return handle;
+}
+void architecture_selection() {
+    for (const auto device :
+         {DeviceTarget{6, 0}, DeviceTarget{7, 5}, DeviceTarget{8, 6}, DeviceTarget{8, 9},
+          DeviceTarget{9, 0}, DeviceTarget{7, 5, true}, DeviceTarget{8, 6, true}}) {
+        for (const std::size_t max_image_bytes : {limits(1000).max_image_bytes, std::size_t{1}}) {
+            const auto handle = prepare_on(device, max_image_bytes);
+            expect(handle.status == CUDA_ERROR_NOT_SUPPORTED && state.capability_queries == 2 &&
+                       !state.module_loads && !state.lookups && !state.handle_count,
+                   "an unqualified device reports NOT_SUPPORTED before image budget, module "
+                   "intake or original BLAS handle creation");
+        }
+    }
+    for (const auto device : {DeviceTarget{7, 0}, DeviceTarget{8, 0}, DeviceTarget{8, 0, true}}) {
+        target = device;
+        const auto selected = selected_image().size();
+        auto handle = prepare_on(device, selected - 1);
+        expect(handle.status == CUDA_ERROR_OUT_OF_MEMORY && state.capability_queries == 2 &&
+                   !state.module_loads && !state.handle_count,
+               "a qualified device charges exactly its selected image before module intake");
+        handle = prepare_on(device, selected);
+        expect(handle.status == CUDA_SUCCESS && state.module_loads == 1 && state.lookups == 25,
+               "the selected image exactly fits its own budget");
+    }
+    target = {};
+}
 }  // namespace
 
 int main() {
     try {
-        if (cuda_sgemm_image().empty()) {
+        if (!cuda_sgemm_is_built(64, false)) {
             std::cout
                 << "GEMM completion provider unavailable; GPU provider checks remain required\n";
             return EXIT_SUCCESS;
         }
         retreat_load_contract();
-        for (const bool observes : {false, true})
-            for (const bool batched : {false, true}) run(observes, batched);
-        for (const bool observes : {false, true})
-            for (const bool batched : {false, true}) run(observes, batched, 32);
-        for (const bool observes : {false, true})
-            for (const bool batched : {false, true}) run(observes, batched, 32, true);
+        for (const auto device :
+             {DeviceTarget{7, 0}, DeviceTarget{8, 0}, DeviceTarget{8, 0, true}}) {
+            target = device;
+            for (const bool observes : {false, true})
+                for (const bool batched : {false, true}) run(observes, batched);
+            for (const bool observes : {false, true})
+                for (const bool batched : {false, true}) run(observes, batched, 32);
+            for (const bool observes : {false, true})
+                for (const bool batched : {false, true}) run(observes, batched, 32, true);
+        }
+        target = {};
+        architecture_selection();
         for (const auto side : {32U, 64U})
             for (const bool batched : {false, true}) geometry_contract(side, batched);
         invalid_geometry();

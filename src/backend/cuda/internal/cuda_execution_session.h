@@ -289,6 +289,9 @@ struct CudaSessionPersistentConfig {
     unsigned int gemm_tile_side{64};
     // Experimental mapped-host GEMM layout; scalar and generic paths stay unchanged.
     bool uses_sharded_host_retreat{};
+    // Diagnostic comparison on compute capability 8.0: load the compute_70
+    // image instead of the SM80 image. No effect on 7.0. Requires replacement.
+    bool uses_portable_gemm_image{};
 };
 struct CudaSessionPersistentProgress {
     std::uint64_t completed_blocks{}, total_blocks{}, physical_launches{}, physical_stops{};

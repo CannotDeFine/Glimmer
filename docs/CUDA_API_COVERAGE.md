@@ -64,9 +64,19 @@ extensions are not generally qualified by the single-device examples.
 
 Cooperative control applies to eligible transformed kernels and selected
 replacements, not arbitrary native vendor kernels. Binary-mapped variants are
-restricted to exact qualified images, ABIs, shapes and devices. The SM70
-CUTLASS provider targets compute capability 7.0; it is not a generic provider
-for other GPU architectures.
+restricted to exact qualified images, ABIs, shapes and devices; the
+launch-admission binary mappings require compute capability 7.0.
+
+The private CUTLASS GEMM provider has one image for compute capability 7.0 and
+one for 8.0; every other device is rejected. Both use strict FP32 or FP16 SIMT
+arithmetic without tensor cores. The 8.0 image stages FP32 operands with
+asynchronous copies and keeps the 7.0 kernel ABI and tile shapes. On an A100
+(8.0), the provider GPU tests pass with both images: exact-oracle results,
+partial retreat and resume, and the sharded signal layout. Randomized FP32 and
+FP16 cases produce bitwise-identical results from the two images and stay
+within the strict FP32 forward-error bound, as cuBLAS does. Whole-device
+participation, performance, application workloads and the qualified split-K
+profiles were not evaluated on 8.0.
 
 Correct output, actual replacement selection, pause/resume behavior and
 whole-device participation are different properties. A successful numerical

@@ -8,8 +8,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <array>
+#include <cmath>
 #include <cstring>
 #include <cstdlib>
+#include <memory>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -499,6 +502,224 @@ void lt(CudaExecutionSession& session, CudaLtRegistry& registry, LibraryCommand 
     b.release();
     a.release();
 }
+bool uses_portable_gemm_image{};
+
+struct CompareCase {
+    cublasOperation_t ta, tb;
+    int rows, columns, depth, batches;
+};
+// Deterministic values in [-1, 1) that are exact in both FP16 and FP32.
+float pseudo_random(std::uint64_t seed) {
+    seed = (seed + 0x9E3779B97F4A7C15ULL) * 0xBF58476D1CE4E5B9ULL;
+    seed ^= seed >> 31;
+    return static_cast<float>(static_cast<int>(seed % 2048U) - 1024) / 1024.0F;
+}
+struct CompareOutput {
+    std::vector<float> values, bounds, reference;
+};
+// One randomized GEMM through a Session; returns outputs plus a float64 host
+// reference and a per-element forward-error bound for strict FP32 accumulation.
+template <typename Element, typename Result>
+CompareOutput compare_gemm(CudaExecutionSession& session, std::uint64_t handle,
+                           const CompareCase& shape, std::uint64_t sequence, bool replaces) {
+    const int a_rows = shape.ta == CUBLAS_OP_N ? shape.rows : shape.depth;
+    const int a_cols = shape.ta == CUBLAS_OP_N ? shape.depth : shape.rows;
+    const int b_rows = shape.tb == CUBLAS_OP_N ? shape.depth : shape.columns;
+    const int b_cols = shape.tb == CUBLAS_OP_N ? shape.columns : shape.depth;
+    const int lda = std::max(a_rows, 1), ldb = std::max(b_rows, 1), ldc = shape.rows;
+    const auto size_a = static_cast<std::size_t>(lda) * std::max(a_cols, 1);
+    const auto size_b = static_cast<std::size_t>(ldb) * std::max(b_cols, 1);
+    const auto size_c = static_cast<std::size_t>(ldc) * shape.columns;
+    const auto batches = static_cast<std::size_t>(shape.batches);
+    Buffer<Element> a(size_a * batches, session, 0.0F), b(size_b * batches, session, 0.0F);
+    Buffer<Result> c(size_c * batches, session, 0.0F);
+    a.pattern([&](std::size_t index) { return pseudo_random(index * 3 + 1); });
+    b.pattern([&](std::size_t index) { return pseudo_random(index * 3 + 2); });
+    c.pattern([&](std::size_t index) { return pseudo_random(index * 3 + 3); });
+    constexpr float alpha = 0.75F, beta = -0.5F;
+    CudaSessionStridedGemmEx problem;
+    auto& typed = problem.operation;
+    typed.operation = {.handle = handle,
+                       .transpose_a = shape.ta,
+                       .transpose_b = shape.tb,
+                       .rows = shape.rows,
+                       .columns = shape.columns,
+                       .depth = shape.depth,
+                       .leading_a = lda,
+                       .leading_b = ldb,
+                       .leading_c = ldc,
+                       .a = a.range(),
+                       .b = b.range(),
+                       .c = c.range(),
+                       .alpha = alpha,
+                       .beta = beta};
+    typed.a_type = typed.b_type = std::is_same_v<Element, float> ? CUDA_R_32F : CUDA_R_16F;
+    typed.c_type = std::is_same_v<Result, float> ? CUDA_R_32F : CUDA_R_16F;
+    std::memcpy(typed.alpha.data(), &alpha, 4);
+    std::memcpy(typed.beta.data(), &beta, 4);
+    problem.strides = {static_cast<long long>(size_a), static_cast<long long>(size_b),
+                       static_cast<long long>(size_c)};
+    problem.batches = shape.batches;
+    replaces_commands = replaces;
+    const auto accepted = shape.batches > 1 ? session.accept_strided_gemm_ex(sequence, problem)
+                                            : session.accept_gemm_ex(sequence, typed);
+    execute(session, accepted, sequence, false, false);
+    const auto actual = c.download();
+    a.unchanged();
+    b.unchanged();
+    CompareOutput output;
+    constexpr double unit_roundoff = 0x1p-24;
+    const double output_roundoff = std::is_same_v<Result, float> ? 0x1p-24 : 0x1p-11;
+    for (std::size_t index = 0; index < actual.size(); ++index) {
+        const bool guard =
+            index < Buffer<Result>::k_guard || index >= actual.size() - Buffer<Result>::k_guard;
+        if (guard) {
+            expect(as_float(actual[index]) == -8192.0F, "output guards remain unchanged");
+            continue;
+        }
+        const auto local = index - Buffer<Result>::k_guard;
+        const auto batch = local / size_c;
+        const auto row = local % size_c % static_cast<std::size_t>(ldc);
+        const auto column = local % size_c / static_cast<std::size_t>(ldc);
+        double exact{}, magnitude{};
+        for (int k = 0; k < shape.depth; ++k) {
+            const auto ak = static_cast<std::size_t>(k);
+            const auto a_index = shape.ta == CUBLAS_OP_N ? row + ak * lda : ak + row * lda;
+            const auto b_index = shape.tb == CUBLAS_OP_N ? ak + column * ldb : column + ak * ldb;
+            const double product =
+                static_cast<double>(
+                    as_float(a.input[Buffer<Element>::k_guard + batch * size_a + a_index])) *
+                as_float(b.input[Buffer<Element>::k_guard + batch * size_b + b_index]);
+            exact += product;
+            magnitude += std::abs(product);
+        }
+        const double original = as_float(c.input[index]);
+        const double expected = alpha * exact + beta * original;
+        // Higham's gamma_(k+2) bound for the FP32 sum and scaling, plus the
+        // final rounding to the output type.
+        const double steps = static_cast<double>(shape.depth) + 2;
+        const double gamma = steps * unit_roundoff / (1 - steps * unit_roundoff);
+        const double bound = gamma * (std::abs(alpha) * magnitude + std::abs(beta * original)) +
+                             output_roundoff * std::abs(expected) + 0x1p-30;
+        output.values.push_back(as_float(actual[index]));
+        output.reference.push_back(static_cast<float>(expected));
+        output.bounds.push_back(static_cast<float>(bound));
+    }
+    c.release();
+    b.release();
+    a.release();
+    return output;
+}
+
+struct CompareSession {
+    CompareSession(std::uint64_t identity, const CudaSessionPersistentConfig& settings,
+                   const CudaSessionLimits& limits)
+        : session({identity, 99}, 100 + identity, dispatch(), limits, settings) {}
+    CudaExecutionSession session;
+    std::uint64_t handle{};
+    std::uint64_t sequence{1};
+};
+std::unique_ptr<CompareSession> compare_session(std::uint64_t identity, bool replaces,
+                                                bool portable) {
+    CudaSessionPersistentConfig settings;
+    settings.workers = replaces ? 320 : 0;
+    settings.replace_sgemm = replaces;
+    settings.uses_portable_gemm_image = portable;
+    CudaSessionLimits limits;
+    limits.max_device_bytes = std::size_t{512} * 1024 * 1024;
+    limits.first_resource_id = identity * 100000;
+    auto owner = std::make_unique<CompareSession>(identity, settings, limits);
+    success(owner->session.initialize(0));
+    const auto blas = owner->session.create_blas();
+    expect(blas.status == CUDA_SUCCESS, "create actual SDK handle and provider metadata");
+    owner->handle = blas.id;
+    // Each Session owns a context; callers activate the one they use.
+    success(owner->session.deactivate());
+    return owner;
+}
+
+template <typename Element, typename Result>
+void compare_case(std::array<std::unique_ptr<CompareSession>, 3>& sessions,
+                  const CompareCase& shape, double& worst_native, double& worst_replacement) {
+    std::array<CompareOutput, 3> outputs;
+    for (std::size_t index = 0; index < sessions.size(); ++index) {
+        auto& owner = *sessions[index];
+        success(owner.session.activate());
+        outputs[index] = compare_gemm<Element, Result>(owner.session, owner.handle, shape,
+                                                       owner.sequence++, index != 0);
+        success(owner.session.deactivate());
+    }
+    const auto& native = outputs[0];
+    const auto& sm80 = outputs[1];
+    const auto& portable = outputs[2];
+    expect(std::memcmp(sm80.values.data(), portable.values.data(),
+                       sm80.values.size() * sizeof(float)) == 0,
+           "the SM80 and portable SM70 images produce bitwise-identical results");
+    for (std::size_t index = 0; index < native.values.size(); ++index) {
+        const double bound = native.bounds[index];
+        const double reference = native.reference[index];
+        const double replacement_error = std::abs(sm80.values[index] - reference);
+        const double native_error = std::abs(native.values[index] - reference);
+        expect(replacement_error <= bound,
+               "the replacement stays within the strict FP32 forward-error bound");
+        worst_replacement =
+            std::max(worst_replacement, bound > 0 ? replacement_error / bound : 0.0);
+        worst_native = std::max(worst_native, bound > 0 ? native_error / bound : 0.0);
+        checked_values += 3;
+    }
+}
+
+void compare_architectures() {
+    CUdevice device{};
+    int major{}, minor{};
+    check(cuInit(0));
+    check(cuDeviceGet(&device, 0));
+    check(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device));
+    check(cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device));
+    std::array<std::unique_ptr<CompareSession>, 3> sessions{compare_session(1, false, false),
+                                                            compare_session(2, true, false),
+                                                            compare_session(3, true, true)};
+    std::vector<CompareCase> shapes;
+    for (const auto ta : {CUBLAS_OP_N, CUBLAS_OP_T})
+        for (const auto tb : {CUBLAS_OP_N, CUBLAS_OP_T}) {
+            for (const auto& [rows, columns, depth] :
+                 {std::array{65, 97, 64}, std::array{33, 47, 13}, std::array{129, 65, 1},
+                  std::array{64, 64, 16}, std::array{1, 1, 7}, std::array{200, 300, 257}})
+                shapes.push_back({ta, tb, rows, columns, depth, 1});
+            shapes.push_back({ta, tb, 65, 97, 24, 3});
+        }
+    shapes.push_back({CUBLAS_OP_N, CUBLAS_OP_N, 512, 384, 1031, 1});
+    shapes.push_back({CUBLAS_OP_T, CUBLAS_OP_N, 768, 768, 3072, 1});
+    double worst_native{}, worst_replacement{};
+    std::size_t cases{};
+    for (const auto& shape : shapes) {
+        compare_case<float, float>(sessions, shape, worst_native, worst_replacement);
+        ++cases;
+        if (shape.rows <= 200) {
+            compare_case<__half, float>(sessions, shape, worst_native, worst_replacement);
+            compare_case<__half, __half>(sessions, shape, worst_native, worst_replacement);
+            cases += 2;
+        }
+    }
+    const auto native_accepted = sessions[0]->session.snapshot().persistent_accepted;
+    const auto sm80_accepted = sessions[1]->session.snapshot().persistent_accepted;
+    const auto portable_accepted = sessions[2]->session.snapshot().persistent_accepted;
+    expect(native_accepted == 0 && sm80_accepted == cases && portable_accepted == cases,
+           "every compared operation actually selected the native or replacement path");
+    for (auto& owner : sessions) {
+        success(owner->session.activate());
+        expect(owner->session.destroy_blas(owner->handle).status == CUDA_SUCCESS,
+               "normal SDK handle cleanup");
+        success(owner->session.shutdown());
+    }
+    std::cout << "{\"status\":\"passed\",\"compute_capability\":\"" << major << '.' << minor
+              << "\",\"cases\":" << cases << ",\"checked_values\":" << checked_values
+              << ",\"bitwise_sm80_vs_portable\":true"
+              << ",\"worst_replacement_error_over_bound\":" << worst_replacement
+              << ",\"worst_cublas_error_over_bound\":" << worst_native
+              << ",\"full_device_qualified\":false,\"performance_qualified\":false}\n";
+}
+
 void run(bool replaces, bool observes, unsigned int tile_side = 64,
          bool sharded_host_retreat = false) {
     replaces_commands = replaces;
@@ -511,6 +732,7 @@ void run(bool replaces, bool observes, unsigned int tile_side = 64,
     settings.gemm_tile_side = replaces ? tile_side : 64;
     settings.observes_block_completion = observes;
     settings.uses_sharded_host_retreat = sharded_host_retreat;
+    settings.uses_portable_gemm_image = replaces && uses_portable_gemm_image;
     CudaSessionLimits limits;
     limits.max_device_bytes = std::size_t{512} * 1024 * 1024;
     CudaExecutionSession session({1, 99}, 101, sdk, limits, settings);
@@ -552,6 +774,7 @@ void run(bool replaces, bool observes, unsigned int tile_side = 64,
               << ",\"workers\":" << settings.workers;
     if (replaces && tile_side != 64) std::cout << ",\"gemm_tile_side\":" << tile_side;
     if (sharded_host_retreat) std::cout << ",\"sharded_host_retreat\":true";
+    if (settings.uses_portable_gemm_image) std::cout << ",\"portable_gemm_image\":true";
     std::cout << ",\"full_device_qualified\":false,\"application_priority_qualified\":false,"
                  "\"performance_qualified\":false,\"full_goal_complete\":false}\n";
 }
@@ -764,6 +987,15 @@ void run_shared_sharded() {
 }  // namespace
 int main(int argc, char** argv) {
     try {
+        if (argc >= 2 && std::string_view(argv[argc - 1]) == "--portable-gemm-image") {
+            uses_portable_gemm_image = true;
+            --argc;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--compare-architectures") {
+            expect(!uses_portable_gemm_image, "comparison selects both images itself");
+            compare_architectures();
+            return EXIT_SUCCESS;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--shared-sharded") {
             run_shared_sharded();
             return EXIT_SUCCESS;
@@ -773,6 +1005,8 @@ int main(int argc, char** argv) {
         const std::string_view mode{argv[1]};
         expect(mode == "--native" || mode == "--ordinary" || mode == "--observed",
                "unknown GPU input");
+        expect(!uses_portable_gemm_image || mode != "--native",
+               "only replacement inputs select a provider image");
         unsigned int tile_side = 64;
         if (argc >= 4) {
             const std::string_view side{argv[3]};
