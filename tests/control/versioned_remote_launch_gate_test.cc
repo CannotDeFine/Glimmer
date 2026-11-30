@@ -155,7 +155,12 @@ void actual_legacy_fallback() {
         expect(task && gate.heartbeat(*task) && gate.complete(*task) && !gate.quarantined(),
                "auto negotiates explicit unsupported, then uses one legacy socket session");
         // The rejected negotiation is answered by the transport, not served as
-        // a domain request.
+        // a domain request. The server counts a request after writing its
+        // reply, so the last count can trail the client's completed call.
+        const auto served_deadline = std::chrono::steady_clock::now() + 2s;
+        while (server.served_request_count() < 3 &&
+               std::chrono::steady_clock::now() < served_deadline)
+            std::this_thread::sleep_for(1ms);
         expect(server.served_request_count() == 3 && server.shared_memory_request_count() == 0,
                "exactly three domain requests were served over the legacy socket");
     }
