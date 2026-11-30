@@ -30,15 +30,35 @@ PtxKernelVariant binary_metadata(bool is_gemm) {
             PtxExecutionKind::kStatic};
 }
 
-bool supports_qualified_binary(const DriverDispatch& driver) {
+struct ComputeCapability {
+    int major{};
+    int minor{};
+};
+
+std::optional<ComputeCapability> current_compute_capability(const DriverDispatch& driver) {
     CUdevice device{};
-    int major{}, minor{};
-    return driver.context_get_device(&device) == CUDA_SUCCESS &&
-           driver.device_get_attribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
-                                       device) == CUDA_SUCCESS &&
-           driver.device_get_attribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
-                                       device) == CUDA_SUCCESS &&
-           major == 7 && minor == 0;
+    ComputeCapability capability;
+    if (driver.context_get_device(&device) != CUDA_SUCCESS ||
+        driver.device_get_attribute(&capability.major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+                                    device) != CUDA_SUCCESS ||
+        driver.device_get_attribute(&capability.minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+                                    device) != CUDA_SUCCESS)
+        return std::nullopt;
+    return capability;
+}
+
+// The mapped cuBLAS cubins are byte-exact 7.0 images.
+bool supports_qualified_binary(const DriverDispatch& driver) {
+    const auto capability = current_compute_capability(driver);
+    return capability && capability->major == 7 && capability->minor == 0;
+}
+
+// The owned SGEMM is source-owned PTX that the Driver compiles for the device.
+// Only devices on which it has been qualified are accepted.
+bool supports_owned_sgemm(const DriverDispatch& driver) {
+    const auto capability = current_compute_capability(driver);
+    return capability && (capability->major == 7 || capability->major == 8) &&
+           capability->minor == 0;
 }
 
 std::optional<std::string_view> textual_ptx(const void* image) {
@@ -806,7 +826,7 @@ CUresult PersistentKernelRuntime::prepare_owned_sgemm(CUcontext context) {
     const auto context_status = driver_.context_get_current(&current);
     if (context_status != CUDA_SUCCESS) return context_status;
     if (current != context) return CUDA_ERROR_INVALID_CONTEXT;
-    if (!supports_qualified_binary(driver_)) return CUDA_ERROR_NOT_SUPPORTED;
+    if (!supports_owned_sgemm(driver_)) return CUDA_ERROR_NOT_SUPPORTED;
     std::shared_ptr<OwnedSgemmRecord> record;
     {
         const std::lock_guard lock(mutex_);

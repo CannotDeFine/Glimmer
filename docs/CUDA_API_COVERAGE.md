@@ -65,7 +65,12 @@ extensions are not generally qualified by the single-device examples.
 Cooperative control applies to eligible transformed kernels and selected
 replacements, not arbitrary native vendor kernels. Binary-mapped variants are
 restricted to exact qualified images, ABIs, shapes and devices; the
-launch-admission binary mappings require compute capability 7.0.
+launch-admission binary mappings require compute capability 7.0. The
+launch-admission path's own FP32 SGEMM and cuBLASLt replacement accepts 7.0 and
+8.0 and rejects other devices. On an A100 (8.0), its GPU tests pass with the
+default three worker blocks: pooled retreat and resume, and correct public
+SGEMM and cuBLASLt results with the expected calls replaced. Performance and
+whole-device participation were not measured there.
 
 The private CUTLASS GEMM provider has one image for compute capability 7.0 and
 one for 8.0; every other device is rejected. Both use strict FP32 or FP16 SIMT

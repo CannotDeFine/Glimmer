@@ -57,8 +57,10 @@ inline constexpr std::array<PtxParameterLayout, 17> kPersistentSgemmParameters{{
 [[nodiscard]] std::optional<PersistentSgemmLayout> persistent_sgemm_layout(
     const PersistentSgemmProblem& problem) noexcept;
 
-// NUL-terminated, source-owned sm_70 PTX. The cooperative pool appends its
-// grid x/y/z, device counter and mapped retreat arguments after the 17 above.
+// NUL-terminated, source-owned sm_70 PTX. The Driver compiles it for the
+// device; preparation accepts only compute capability 7.0 and 8.0. The
+// cooperative pool appends its grid x/y/z, device counter and mapped retreat
+// arguments after the 17 above.
 // Parameter 14 names an optional pair of u32 first-tile/first-compute flags;
 // parameter 15 names per-tile u32 counts. The compute word depends on the
 // first sixteen FMAs in physical CTA zero/thread zero, never on preparation.

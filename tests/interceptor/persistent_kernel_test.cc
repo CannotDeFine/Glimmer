@@ -13,6 +13,7 @@
 #include <vector>
 #include <mutex>
 #include <fstream>
+#include <utility>
 
 namespace {
 
@@ -71,6 +72,7 @@ struct StubState {
     bool used_capture_ptds = false;
     int resident_blocks = 1;
     int compute_major = 7;
+    int compute_minor = 0;
     int grid_x_limit = std::numeric_limits<int>::max();
     CUstreamCaptureStatus capture_status = CU_STREAM_CAPTURE_STATUS_NONE;
     unsigned int load_count = 0;
@@ -206,7 +208,7 @@ CUresult device_attribute(int* value, CUdevice_attribute attribute, CUdevice) {
             *value = g_state.compute_major;
             break;
         case CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR:
-            *value = 0;
+            *value = g_state.compute_minor;
             break;
         case CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X:
             *value = g_state.grid_x_limit;
@@ -442,10 +444,35 @@ bool test_owned_sgemm() {
                 "wrong-context SGEMM was prepared"))
         return false;
     g_state.current_context = context_handle();
-    g_state.compute_major = 8;
-    return expect(isolated.prepare_owned_sgemm(context_handle()) == CUDA_ERROR_NOT_SUPPORTED &&
-                      g_state.library_load_count == 0,
-                  "out-of-scope device prepared owned SGEMM");
+    for (const auto& [major, minor] :
+         {std::pair{6, 0}, std::pair{7, 5}, std::pair{8, 6}, std::pair{8, 9}, std::pair{9, 0}}) {
+        g_state.compute_major = major;
+        g_state.compute_minor = minor;
+        if (!expect(isolated.prepare_owned_sgemm(context_handle()) == CUDA_ERROR_NOT_SUPPORTED &&
+                        g_state.library_load_count == 0 && !isolated.owned_sgemm(context_handle()),
+                    "out-of-scope device prepared owned SGEMM"))
+            return false;
+    }
+    g_state.should_fail_device_attribute = true;
+    if (!expect(isolated.prepare_owned_sgemm(context_handle()) == CUDA_ERROR_NOT_SUPPORTED &&
+                    g_state.library_load_count == 0,
+                "unknown device prepared owned SGEMM"))
+        return false;
+    for (const int major : {7, 8}) {
+        g_state = {};
+        g_state.compute_major = major;
+        PersistentKernelRuntime qualified(driver, 3, false, true);
+        // The lookup's code lease ends with this statement, before cleanup.
+        if (!expect(qualified.prepare_owned_sgemm(context_handle()) == CUDA_SUCCESS &&
+                        g_state.library_load_count == 1 && qualified.owned_sgemm(context_handle()),
+                    "qualified device did not prepare owned SGEMM"))
+            return false;
+        if (!expect(qualified.forget_context_checked(context_handle()) == CUDA_SUCCESS &&
+                        g_state.library_unload_count == 1 && !g_state.guard_failed,
+                    "qualified device SGEMM cleanup failed"))
+            return false;
+    }
+    return true;
 }
 
 bool test_launch_and_cleanup() {
