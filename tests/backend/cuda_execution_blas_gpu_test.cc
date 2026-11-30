@@ -73,10 +73,14 @@ void run(bool is_device_tool) {
     CudaExecutionSession session({1, 1}, 1, dispatch);
     success(session.initialize(0));
     CUdevice device{};
-    int sms{};
+    int sms{}, major{}, minor{};
     check(cuDeviceGet(&device, 0));
     check(cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device));
-    expect(sms == 80, "current V100 has 80 available SMs; availability is not participation");
+    check(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device));
+    check(cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device));
+    // Availability is not participation; this only rejects partitioned devices.
+    expect((major == 7 && minor == 0 && sms == 80) || (major == 8 && minor == 0 && sms == 108),
+           "fixture requires a complete 80-SM V100 or 108-SM A100");
     const auto module = session.load_ptx(kDelay);
     success(module);
     const auto delay = session.get_function(module.id, "delay");

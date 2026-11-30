@@ -237,9 +237,15 @@ static_assert(sizeof(Parameters) == 24 && sizeof(PrivateParameters) == 56 &&
 void run(const std::shared_ptr<Resources>& resources) {
     CUdevice device{};
     check(cuDeviceGet(&device, 0), "get device");
-    int sms{};
+    int sms{}, major{}, minor{};
     check(cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device), "SM count");
-    expect(sms == 80, "this correctness fixture explicitly targets the 80-SM V100");
+    check(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device),
+          "capability major");
+    check(cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device),
+          "capability minor");
+    // Worker counts below are explicit correctness geometry, not SM coverage.
+    expect((major == 7 && minor == 0 && sms == 80) || (major == 8 && minor == 0 && sms == 108),
+           "this correctness fixture targets a complete 80-SM V100 or 108-SM A100");
     check(cuCtxCreate(&resources->context, CU_CTX_MAP_HOST, device), "owned context");
     const auto transformed = glimmer::transform::transform_persistent_ptx(
         kSource, glimmer::transform::PtxExecutionKind::kPreemptive);
