@@ -26,8 +26,8 @@ bool run() {
     const std::array<PtxParameterLayout, 3> layout{{{8, 8}, {4, 4}, {16, 16}}};
     std::array<void*, 3> addresses{&pointer, &scalar, aggregate.data()};
     auto original = OwnedKernelArguments::copy(layout, addresses.data());
-    if (!expect(original.has_value(), "validated scalar and aggregate arguments must copy")) {
-        return false;
+    if (!original.has_value()) {
+        return expect(false, "validated scalar and aggregate arguments must copy");
     }
     const auto* stored = original->addresses()[0];
     auto moved = std::move(*original);

@@ -220,7 +220,7 @@ class ScriptedPeer final {
             if (request != internal::kSharedControlOpen) {
                 return request;
             }
-            require(channel.create_server(incarnation_), "scripted shared channel created");
+            require(channel.create_server(incarnation), "scripted shared channel created");
             send_socket_line(client, internal::kSharedControlReady);
             require(channel.send_offer(client, 2s), "scripted shared channel offered");
         }
@@ -296,7 +296,7 @@ class ScriptedPeer final {
             require(::close(client) == 0, "completed scripted connection closed");
         }
     }
-    const internal::ServiceIncarnation incarnation_ = internal::new_service_incarnation();
+    const internal::ServiceIncarnation incarnation = internal::new_service_incarnation();
     std::vector<Step> script_;
     bool is_blocking_{};
     bool has_entered_{};

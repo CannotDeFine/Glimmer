@@ -166,12 +166,15 @@ void test_in_flight_stop(bool should_fail, bool should_throw) {
 void test_scope_exception_and_competing_starts() {
     NativeExecutionHeartbeat owner([](TaskExecutionIdentity) { return true; },
                                    std::chrono::hours{1});
+    bool is_original_exception_caught = false;
     try {
         Session session(owner, {31, 1});
         require(session.valid(), "exception scope should start");
         throw std::runtime_error("original operation exception");
     } catch (const std::runtime_error&) {
+        is_original_exception_caught = true;
     }
+    require(is_original_exception_caught, "the original exception must leave the session scope");
     Session restored(owner, {31, 2});
     require(restored.valid() && restored.stop(), "scope unwinding must retire the CPU session");
     std::barrier boundary(9);

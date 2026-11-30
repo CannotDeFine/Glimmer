@@ -342,7 +342,10 @@ void test_accumulated_timing() {
     const auto submitted = service.submit({.tenant_id = "timed", .memory_bytes = 60},
                                           register_resource, nullptr, kOwner);
     const auto first = service.claim_execution(submitted.task_id, kOwner);
-    expect(first.has_value(), "timing fixture should acquire execution");
+    if (!first.has_value()) {
+        expect(false, "timing fixture should acquire execution");
+        return;
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds{10});
     expect(service.suspend_execution({submitted.task_id, first->dispatch_sequence}, kOwner) &&
                timing.calls == 0,
