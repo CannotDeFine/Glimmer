@@ -498,6 +498,12 @@ int main() {
     const auto cleanup_deadline = Clock::now() + 1s;
     while (inventory("/proc/self/task") != threads && Clock::now() < cleanup_deadline)
         std::this_thread::yield();
-    require(inventory("/proc/self/fd") == descriptors && inventory("/proc/self/task") == threads,
+    const auto final_descriptors = inventory("/proc/self/fd");
+    const auto final_threads = inventory("/proc/self/task");
+    if (final_descriptors != descriptors || final_threads != threads) {
+        std::cerr << "descriptors " << descriptors << " -> " << final_descriptors << ", threads "
+                  << threads << " -> " << final_threads << '\n';
+    }
+    require(final_descriptors == descriptors && final_threads == threads,
             "all success/rejection/fork/containment CPU resources retire");
 }
