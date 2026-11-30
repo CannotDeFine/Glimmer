@@ -203,6 +203,18 @@ class BertContractTest(unittest.TestCase):
             self.assertFalse(report["preemption_acceptance"])
             self.assertEqual(report["controls"], [])
 
+    def test_qualification_accepts_only_one_complete_v100_or_a100(self):
+        self.assertEqual(qualification.device_identity("GPU-a, Tesla V100-PCIE-16GB, 560.35.05"),
+                         ("GPU-a", 80))
+        self.assertEqual(qualification.device_identity("GPU-b, NVIDIA A100 80GB PCIe, 560.35.05"),
+                         ("GPU-b", 108))
+        for gpu in ("GPU-c, NVIDIA A100 80GB PCIe, 560.35.05\nGPU-d, NVIDIA A100 80GB PCIe, 560.35.05",
+                    "GPU-e, NVIDIA A10, 560.35.05", "GPU-f, NVIDIA H100 PCIe, 560.35.05",
+                    "GPU-g, NVIDIA A1000, 560.35.05", "MIG-h, NVIDIA A100 80GB PCIe, 560.35.05",
+                    "GPU-i, NVIDIA A100 80GB PCIe"):
+            with self.subTest(gpu=gpu), self.assertRaises(ValueError):
+                qualification.device_identity(gpu)
+
     def test_qualification_foreign_process_rejection_precedes_application(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary) / "control"

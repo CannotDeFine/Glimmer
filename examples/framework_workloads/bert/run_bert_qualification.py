@@ -16,6 +16,18 @@ from run_bert_handoff import stop_group
 CONTROLS = (("native", "training"), ("cooperative", "training"),
             ("native", "inference"), ("cooperative", "inference"))
 SELECTIONS = {"persistent_sgemm": 432, "persistent_lt_bias": 216}
+# Complete-device SM counts of the GPUs whose owned SGEMM is qualified.
+DEVICE_SMS = {"V100": 80, "A100": 108}
+
+
+def device_identity(gpu):
+    """Return the UUID and complete SM count of one nvidia-smi uuid,name,driver row."""
+    fields = [field.strip() for field in gpu.split(",")]
+    words = fields[1].replace("-", " ").split() if len(fields) == 3 else []
+    models = [name for name in DEVICE_SMS if name in words]
+    if len(gpu.splitlines()) != 1 or len(models) != 1 or not fields[0].startswith("GPU-"):
+        raise ValueError("this qualification requires one V100 or A100 at index 0")
+    return fields[0], DEVICE_SMS[models[0]]
 
 
 def validate_control(result, mode, role, log):
@@ -72,7 +84,7 @@ def mapped_vendor_libraries(pid):
 def collect(args, mode, role, folder):
     folder.mkdir()
     env = environment(mode, args.build)
-    env["CUDA_VISIBLE_DEVICES"] = "0"
+    env.update(CUDA_VISIBLE_DEVICES="0", CUDA_DEVICE_ORDER="PCI_BUS_ID")
     if mode == "cooperative":
         env["GLIMMER_TRACE_KERNEL_LAUNCHES"] = "1"
     report = {"status": "failed", "mode": mode, "role": role,
@@ -130,8 +142,7 @@ def run(args):
     report = {"status": "failed", "controls": [], "diagnostic_only": True,
               "provider": "retained application-owned 16x16 PTX SGEMM; not standalone CUTLASS",
               "full_card_acceptance": False, "performance_acceptance": False,
-              "preemption_acceptance": False, "expected_useful_compute_sms": 80,
-              "persistent_worker_blocks": 320}
+              "preemption_acceptance": False, "persistent_worker_blocks": 320}
     try:
         report["build_configuration"] = optimized_build(args.build)
         assets = validate_assets(args.assets)
@@ -154,12 +165,12 @@ def run(args):
                  args.assets / "manifest.json", args.build / "lib/libglimmer_cuda_interceptor.so"]
         report["fingerprints"] = {str(path): sha256(path) for path in paths}
         report["gpu_before"] = check_gpu(set())
-        gpu = subprocess.run(["nvidia-smi", "--query-gpu=uuid,name,driver_version",
+        # Every control pins CUDA_VISIBLE_DEVICES=0 with PCI bus ordering, which
+        # matches nvidia-smi index 0; each result's UUID is checked against it.
+        gpu = subprocess.run(["nvidia-smi", "--id=0", "--query-gpu=uuid,name,driver_version",
                               "--format=csv,noheader"], check=True, capture_output=True,
                              text=True, timeout=10).stdout.strip()
-        if len(gpu.splitlines()) != 1 or "Tesla V100" not in gpu:
-            raise ValueError("this qualification requires the single fixed V100")
-        args.device_uuid = gpu.split(",")[0].strip()
+        args.device_uuid, report["expected_useful_compute_sms"] = device_identity(gpu)
         report["gpu_identity"] = gpu
         for mode, role in CONTROLS:
             name = f"{mode}-{role}"
