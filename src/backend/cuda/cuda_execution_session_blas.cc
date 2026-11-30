@@ -1445,9 +1445,14 @@ ExecutionAcceptance CudaExecutionSession::Implementation::accept_gemm(
             } else if (uses_split_reduction) {
                 put(96, std::uint32_t{768});
             }
-            const std::size_t ordinary_bytes = batch ? 128 : uses_split_reduction ? 104 : 96;
+            // The Driver rejects a launch buffer longer than the entry's parameters
+            // with CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES. Without the observed
+            // completion pointer, the buffer ends at the last ordinary parameter;
+            // with it, the pointer sits at the next eight-byte boundary.
+            const std::size_t ordinary_end = batch ? 124 : uses_split_reduction ? 100 : 96;
+            const std::size_t completion_offset = batch ? 128 : uses_split_reduction ? 104 : 96;
             if (state.persistent.observes_block_completion)
-                put(ordinary_bytes, progress->block_completion());
+                put(completion_offset, progress->block_completion());
             std::erase_if(state.progress, [](const auto& entry) { return entry.expired(); });
             auto accepted = state.executor->accept_persistent_kernel(
                 sequence,
@@ -1457,8 +1462,9 @@ ExecutionAcceptance CudaExecutionSession::Implementation::accept_gemm(
                  .block = {128, 1, 1},
                  .parameters = {}},
                 {state.storage->gemm_functions[variant], state.persistent.workers,
-                 std::span{parameters}.first(ordinary_bytes +
-                                             (state.persistent.observes_block_completion ? 8 : 0)),
+                 std::span{parameters}.first(state.persistent.observes_block_completion
+                                                 ? completion_offset + 8
+                                                 : ordinary_end),
                  progress});
             if (accepted.accepted()) {
                 state.progress.push_back(progress);

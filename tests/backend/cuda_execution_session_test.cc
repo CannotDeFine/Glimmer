@@ -495,11 +495,12 @@ CUresult CUDAAPI launch(CUfunction function, unsigned int grid_x, unsigned int g
         for (std::size_t variant = 0; variant < state.gemm_storage.size(); ++variant)
             if (function == reinterpret_cast<CUfunction>(&state.gemm_storage[variant]))
                 state.gemm_variant = static_cast<unsigned int>(variant);
-        const std::size_t parameter_bytes = state.gemm_variant == 24  ? 104
+        // The Driver rejects a buffer longer than the entry's parameters.
+        const std::size_t parameter_bytes = state.gemm_variant == 24  ? 100
                                             : state.gemm_variant < 12 ? 96
-                                                                      : 128;
+                                                                      : 124;
         expect(extra && *static_cast<std::size_t*>(extra[3]) == parameter_bytes,
-               "replacement uses independently checked flat GEMM or batch ABI");
+               "replacement buffer ends exactly at the flat GEMM or batch ABI's last parameter");
         std::memcpy(state.gemm_parameters.data(), extra[1], parameter_bytes);
         CUdeviceptr counter{};
         std::memcpy(&counter, state.gemm_parameters.data() + 80, 8);

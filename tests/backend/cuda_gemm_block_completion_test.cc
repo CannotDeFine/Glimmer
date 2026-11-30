@@ -199,9 +199,13 @@ CudaSessionDispatch dispatch() {
             function == reinterpret_cast<CUfunction>(&state.functions[state.is_batched ? 12 : 0]) &&
                 workers == 320 && threads == 128 && !parameters && extra,
             "actual selected provider launch keeps explicit worker/block geometry");
+        // Like the Driver, require the buffer to end at the entry's last
+        // parameter: 124 bytes for the batch ABI, or the aligned witness.
         const auto base_bytes = state.is_batched ? std::size_t{128} : 96;
-        expect(*static_cast<const std::size_t*>(extra[3]) == base_bytes + (state.observes ? 8 : 0),
-               "observed packing appends only the explicit pointer; default ABI is unchanged");
+        const auto ordinary_end = state.is_batched ? std::size_t{124} : 96;
+        expect(*static_cast<const std::size_t*>(extra[3]) ==
+                   (state.observes ? base_bytes + 8 : ordinary_end),
+               "observed packing appends only the explicit pointer; default ABI ends exactly");
         const auto* data = static_cast<const std::byte*>(extra[1]);
         state.counter = parameter<CUdeviceptr>(data, 80);
         state.retreat = parameter<CUdeviceptr>(data, 88);

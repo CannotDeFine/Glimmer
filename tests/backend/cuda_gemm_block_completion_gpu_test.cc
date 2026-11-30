@@ -129,9 +129,13 @@ CUresult CUDAAPI launch(CUfunction function, unsigned int x, unsigned int y, uns
            "actual GEMM launch has explicit full-device worker geometry");
     const auto bytes = *static_cast<const std::size_t*>(extra[3]);
     const auto ordinary = bytes - (observes_launches ? 8 : 0);
-    expect((ordinary == 96 || ordinary == 104 || ordinary == 128 || ordinary == 168) &&
-               bytes <= trace.arguments.size(),
-           "actual private provider packing and pointer width");
+    // Without a witness the buffer ends at the last parameter (the Driver
+    // rejects longer buffers); the witness sits at the next 8-byte boundary.
+    expect(
+        (observes_launches ? ordinary == 96 || ordinary == 104 || ordinary == 128 || ordinary == 168
+                           : bytes == 96 || bytes == 100 || bytes == 124 || bytes == 168) &&
+            bytes <= trace.arguments.size(),
+        "actual private provider packing and pointer width");
     if (!trace.launches) {
         trace.function = function;
         trace.stream = stream;

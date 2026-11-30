@@ -432,9 +432,13 @@ if(BUILD_TESTING)
                     --observed --gemm-tile-side 32 --sharded-retreat)
             add_test(NAME glimmer_backend_cuda_gemm_sharded_shared_gpu_test
                 COMMAND glimmer_backend_cuda_gemm_block_completion_gpu_test --shared-sharded)
+            # Ordinary entries pack no witness, so their launch buffers end unaligned.
+            add_test(NAME glimmer_backend_cuda_gemm_ordinary_gpu_test
+                COMMAND glimmer_backend_cuda_gemm_block_completion_gpu_test --ordinary)
             set_tests_properties(glimmer_backend_cuda_gemm_block_completion_gpu_test
                 glimmer_backend_cuda_gemm_sharded_gpu_test
-                glimmer_backend_cuda_gemm_sharded_shared_gpu_test PROPERTIES TIMEOUT 150)
+                glimmer_backend_cuda_gemm_sharded_shared_gpu_test
+                glimmer_backend_cuda_gemm_ordinary_gpu_test PROPERTIES TIMEOUT 150)
         endif()
         glimmer_add_test_program(glimmer_backend_cuda_execution_blas_gpu_test
             SOURCES "${PROJECT_SOURCE_DIR}/tests/backend/cuda_execution_blas_gpu_test.cc"
