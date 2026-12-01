@@ -227,51 +227,67 @@ class BertContractTest(unittest.TestCase):
                                "max_relative_l2": max_l2, "median_relative_l2": median_l2}}
 
     def test_training_variance_criterion_keeps_loss_and_gradients_strict(self):
-        control = self.comparison_statistics(start=15.4, end=16.9, parameter=11.3, elements=225,
-                                             max_l2=2.07, median_l2=2.1e-8, gradient=0.25)
-        accepted = comparison.verdict(self.comparison_statistics(), control)
+        # Each control deviates on a different logit tensor; the bound is their maximum.
+        controls = [self.comparison_statistics(start=15.4, end=0.3, parameter=11.3, elements=225,
+                                               max_l2=2.07, median_l2=2.1e-8, gradient=0.25),
+                    self.comparison_statistics(start=1.7, end=9.2, parameter=6.9, elements=4,
+                                               max_l2=0.88, median_l2=3.2e-8, gradient=0.6),
+                    self.comparison_statistics(start=0.4, end=3.0, parameter=2.0, elements=1,
+                                               max_l2=0.1, median_l2=1e-8)]
+        accepted = comparison.verdict(self.comparison_statistics(end=13.0), controls)
         self.assertEqual(accepted["margin"], 1.5)
         self.assertEqual((accepted["rtol"], accepted["atol"]), (2e-4, 2e-5))
+        self.assertEqual(accepted["logit_bound"]["worst_ratio"], 15.4)
+        self.assertEqual(accepted["parameter_bound"]["out_of_tolerance_elements"], 225)
         rejected = {
             "loss": self.comparison_statistics(loss=1.01),
             "gradient": self.comparison_statistics(gradient=1.01),
             "start logits": self.comparison_statistics(start=23.2),
+            "end logits": self.comparison_statistics(end=23.2),
             "parameter ratio": self.comparison_statistics(parameter=17.0),
             "parameter elements": self.comparison_statistics(elements=338),
             "parameter maximum L2": self.comparison_statistics(max_l2=3.11),
-            "parameter median L2": self.comparison_statistics(median_l2=3.2e-8),
+            "parameter median L2": self.comparison_statistics(median_l2=4.9e-8),
             "wrong GEMM": self.comparison_statistics(loss=4e3, gradient=5e4, start=1e5),
         }
         for name, candidate in rejected.items():
             with self.subTest(name=name), self.assertRaises(ValueError):
-                comparison.verdict(candidate, control)
+                comparison.verdict(candidate, controls)
         # A logit within the fixed tolerance needs no native variance to pass.
-        comparison.verdict(self.comparison_statistics(end=0.9),
-                           self.comparison_statistics(end=0.0, parameter=11.3, elements=225,
-                                                      max_l2=2.07, median_l2=2.1e-8))
-        for name, bad_control in {
-                "unchanged control": self.comparison_statistics(parameter=0.0),
-                "control gradient": self.comparison_statistics(gradient=1.5)}.items():
+        quiet = [dict(control, logits={name: {"worst_ratio": 0.0, "relative_l2": 0.0}
+                                       for name in comparison.LOGITS}) for control in controls]
+        comparison.verdict(self.comparison_statistics(start=0.9, end=0.9), quiet)
+        with self.assertRaises(ValueError):
+            comparison.verdict(self.comparison_statistics(start=1.1, end=0.9), quiet)
+        for name, bad_controls in {
+                "unchanged control": [*controls[:2], self.comparison_statistics(parameter=0.0)],
+                "control gradient": [*controls[:2], self.comparison_statistics(gradient=1.5)],
+                "too few controls": controls[:2],
+                "not a list": tuple(controls)}.items():
             with self.subTest(name=name), self.assertRaises(ValueError):
-                comparison.verdict(self.comparison_statistics(), bad_control)
+                comparison.verdict(self.comparison_statistics(), bad_controls)
         # A start-logit worst ratio inside the bound does not excuse a larger relative L2.
         wide = self.comparison_statistics()
         wide["logits"]["start_logits"]["relative_l2"] = 1.6e-3
         with self.assertRaises(ValueError):
-            comparison.verdict(wide, control)
+            comparison.verdict(wide, controls)
         malformed = self.comparison_statistics()
         malformed["parameters"]["out_of_tolerance_elements"] = True
         with self.assertRaises(ValueError):
-            comparison.verdict(malformed, control)
+            comparison.verdict(malformed, controls)
         malformed = self.comparison_statistics()
         malformed["logits"].pop("end_logits")
         with self.assertRaises(ValueError):
-            comparison.verdict(malformed, control)
+            comparison.verdict(malformed, controls)
 
-    def test_variance_controls_use_snapshots_and_an_alternate_native_algorithm(self):
-        self.assertEqual(qualification.VARIANCE_CONTROLS[:3], (("native", "training"),
-                         ("native-alternate", "training"), ("cooperative", "training")))
-        for mode, expected in (("native", False), ("native-alternate", True), ("cooperative", True)):
+    def test_variance_controls_use_snapshots_and_alternate_native_algorithms(self):
+        alternates = tuple(qualification.ALTERNATE_CUBLAS)
+        self.assertEqual(len(alternates), comparison.CONTROLS)
+        self.assertEqual(len({str(value) for value in qualification.ALTERNATE_CUBLAS.values()}), 3)
+        self.assertEqual(qualification.VARIANCE_CONTROLS[:5], (("native", "training"),
+                         *((mode, "training") for mode in alternates), ("cooperative", "training")))
+        for mode in ("native", *alternates, "cooperative"):
+            expected = mode != "native"
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
                 root = pathlib.Path(temporary) / "control"
                 args = argparse.Namespace(build=pathlib.Path("/build"), python=pathlib.Path("/python"),
@@ -284,7 +300,7 @@ class BertContractTest(unittest.TestCase):
                 self.assertEqual("--snapshot" in report["command"], expected)
                 self.assertEqual("--reference" in report["command"], not expected)
                 self.assertEqual(report["environment"].get("CUBLAS_WORKSPACE_CONFIG"),
-                                 ":0:0" if mode == "native-alternate" else None)
+                                 qualification.ALTERNATE_CUBLAS.get(mode, {}).get("CUBLAS_WORKSPACE_CONFIG"))
                 self.assertEqual("LD_PRELOAD" in report["environment"], mode == "cooperative")
 
     def test_snapshot_controls_check_selection_and_reference_identity(self):
@@ -296,7 +312,7 @@ class BertContractTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             qualification.validate_control(result, "cooperative", "training", "", True)
         with self.assertRaises(ValueError):
-            qualification.validate_control(result, "native-alternate", "training", log, True)
+            qualification.validate_control(result, "native-alternate-1", "training", log, True)
         with tempfile.TemporaryDirectory() as temporary:
             folder = pathlib.Path(temporary)
             (folder / "snapshot.pt").write_bytes(b"snapshot")
@@ -308,26 +324,41 @@ class BertContractTest(unittest.TestCase):
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     qualification.validate_snapshot(dict(candidate, **change), folder, reference)
 
-    def test_training_comparison_requires_the_alternate_algorithm_control(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            output = pathlib.Path(temporary)
-            (output / "native-alternate-training").mkdir()
-            args = argparse.Namespace(python=pathlib.Path("/python"), reference=pathlib.Path("/reference"))
-            for environment in ({}, {"CUBLAS_WORKSPACE_CONFIG": ":4096:8"}):
-                (output / "native-alternate-training/control.json").write_text(
-                    json.dumps({"status": "ok", "environment": environment}))
-                with self.subTest(environment=environment), \
-                        mock.patch.object(qualification.subprocess, "run") as spawn, \
+    @staticmethod
+    def write_alternate_controls(output, environments=None):
+        for index, (mode, settings) in enumerate(qualification.ALTERNATE_CUBLAS.items()):
+            (output / f"{mode}-training").mkdir()
+            environment = settings if environments is None else environments[index]
+            (output / f"{mode}-training/control.json").write_text(
+                json.dumps({"status": "ok", "environment": environment}))
+
+    def test_training_comparison_requires_every_alternate_algorithm_control(self):
+        settings = list(qualification.ALTERNATE_CUBLAS.values())
+        args = argparse.Namespace(python=pathlib.Path("/python"), reference=pathlib.Path("/reference"))
+        for environments in ([{}, *settings[1:]], [settings[0], settings[0], settings[2]],
+                             [*settings[:2], {"CUBLAS_WORKSPACE_CONFIG": ":4096:8"}]):
+            with self.subTest(environments=environments), tempfile.TemporaryDirectory() as temporary:
+                output = pathlib.Path(temporary)
+                self.write_alternate_controls(output, environments)
+                with mock.patch.object(qualification.subprocess, "run") as spawn, \
                         self.assertRaises(ValueError):
                     qualification.compare_training(args, output)
                 spawn.assert_not_called()
+        with tempfile.TemporaryDirectory() as temporary:
+            output = pathlib.Path(temporary)
+            self.write_alternate_controls(output)
+            completed = mock.Mock(returncode=0, stdout=json.dumps({"status": "ok"}), stderr="")
+            with mock.patch.object(qualification.subprocess, "run", return_value=completed) as spawn, \
+                    mock.patch.object(qualification, "sha256", return_value="digest"):
+                result = qualification.compare_training(args, output)
+            command = spawn.call_args.args[0]
+            self.assertEqual(command.count("--control"), 3)
+            self.assertEqual(result["snapshot_sha256"]["controls"], ["digest"] * 3)
 
     def test_training_comparison_failures_never_pass(self):
         with tempfile.TemporaryDirectory() as temporary:
             output = pathlib.Path(temporary)
-            (output / "native-alternate-training").mkdir()
-            (output / "native-alternate-training/control.json").write_text(json.dumps(
-                {"status": "ok", "environment": dict(qualification.ALTERNATE_CUBLAS)}))
+            self.write_alternate_controls(output)
             args = argparse.Namespace(python=pathlib.Path("/python"), reference=pathlib.Path("/reference"))
             for returncode, stdout in ((1, json.dumps({"status": "ok"})),
                                        (0, json.dumps({"status": "failed", "error": "bound"})),

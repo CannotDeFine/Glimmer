@@ -16,12 +16,15 @@ from training_comparison import IDENTITY, VARIANCE_STATUS
 
 CONTROLS = (("native", "training"), ("cooperative", "training"),
             ("native", "inference"), ("cooperative", "inference"))
-# On the A100 a second native training run with another valid cuBLAS
-# algorithm measures native summation-order variance; see training_comparison.
-VARIANCE_CONTROLS = (("native", "training"), ("native-alternate", "training"),
+# On the A100, native training runs with other cuBLAS workspace limits, and so
+# other valid algorithms, measure native summation-order variance; see
+# training_comparison.
+ALTERNATE_CUBLAS = {"native-alternate-1": {"CUBLAS_WORKSPACE_CONFIG": ":0:0"},
+                    "native-alternate-2": {"CUBLAS_WORKSPACE_CONFIG": ":16:8"},
+                    "native-alternate-3": {"CUBLAS_WORKSPACE_CONFIG": ":64:8"}}
+VARIANCE_CONTROLS = (("native", "training"), *((mode, "training") for mode in ALTERNATE_CUBLAS),
                      ("cooperative", "training"), ("native", "inference"),
                      ("cooperative", "inference"))
-ALTERNATE_CUBLAS = {"CUBLAS_WORKSPACE_CONFIG": ":0:0"}
 SELECTIONS = {"persistent_sgemm": 432, "persistent_lt_bias": 216}
 # Complete-device SM counts of the GPUs whose owned SGEMM is qualified.
 DEVICE_SMS = {"V100": 80, "A100": 108}
@@ -109,10 +112,9 @@ def mapped_vendor_libraries(pid):
 def collect(args, mode, role, folder):
     folder.mkdir()
     snapshot = uses_snapshot(args, mode, role)
-    env = environment("native" if mode == "native-alternate" else mode, args.build)
+    env = environment("native" if mode in ALTERNATE_CUBLAS else mode, args.build)
     env.update(CUDA_VISIBLE_DEVICES="0", CUDA_DEVICE_ORDER="PCI_BUS_ID")
-    if mode == "native-alternate":
-        env.update(ALTERNATE_CUBLAS)
+    env.update(ALTERNATE_CUBLAS.get(mode, {}))
     if mode == "cooperative":
         env["GLIMMER_TRACE_KERNEL_LAUNCHES"] = "1"
     report = {"status": "failed", "mode": mode, "role": role,
@@ -168,14 +170,16 @@ def collect(args, mode, role, folder):
 
 
 def compare_training(args, output):
-    """Bound cooperative training by the same run's native-alternate control (uses args.python)."""
-    control = json.loads((output / "native-alternate-training/control.json").read_text())
-    if control.get("status") != "ok" or any(control["environment"].get(key) != value
-                                            for key, value in ALTERNATE_CUBLAS.items()):
-        raise ValueError("the native-alternate control is missing or used the default algorithms")
+    """Bound cooperative training by the same run's native-alternate controls (uses args.python)."""
+    for mode, settings in ALTERNATE_CUBLAS.items():
+        control = json.loads((output / f"{mode}-training/control.json").read_text())
+        if control.get("status") != "ok" or any(control["environment"].get(key) != value
+                                                for key, value in settings.items()):
+            raise ValueError("a native-alternate control is missing or used other cuBLAS settings")
+    controls = [output / f"{mode}-training/application" for mode in ALTERNATE_CUBLAS]
     command = [str(args.python), "-B", str(EXAMPLE / "training_comparison.py"),
                "--reference", str(args.reference),
-               "--control", str(output / "native-alternate-training/application"),
+               *(item for control in controls for item in ("--control", str(control))),
                "--candidate", str(output / "cooperative-training/application")]
     completed = subprocess.run(command, capture_output=True, text=True, timeout=600)
     try:
@@ -186,10 +190,9 @@ def compare_training(args, output):
         error = comparison.get("error") if isinstance(comparison, dict) else None
         raise ValueError(f"training comparison failed: {error}")
     comparison["snapshot_sha256"] = {
-        name: sha256(folder / "snapshot.pt") for name, folder in (
-            ("reference", args.reference),
-            ("control", output / "native-alternate-training/application"),
-            ("candidate", output / "cooperative-training/application"))}
+        "reference": sha256(args.reference / "snapshot.pt"),
+        "controls": [sha256(control / "snapshot.pt") for control in controls],
+        "candidate": sha256(output / "cooperative-training/application/snapshot.pt")}
     return comparison
 
 
