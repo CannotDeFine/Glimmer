@@ -435,11 +435,13 @@ def collect(args, mode, output):
             base = environment("native", args.build)
             services = []
             if mode != "native":
-                services.append(spawn("service", [str(args.build / "bin/glimmer_control_service"),
-                    "--socket", str(socket), "--quota-bytes", "12884901888", "--execution-mode", "remote",
-                    "--lease-timeout-ms", "5000", "--max-queued-tasks", "256", "--max-concurrent-tasks", "1",
+                # Cooperative claims use the execution protocol, which only the
+                # task execution service serves; the launch-lease service rejects them.
+                services.append(spawn("service", [str(args.build / "bin/glimmer_task_execution_service"),
+                    "--socket", str(socket), "--quota-bytes", "12884901888",
+                    "--max-queued-tasks", "256", "--max-concurrent-tasks", "1",
                     "--scheduler-policy", "priority", "--priority-reserved-slots", "0",
-                    "--priority-threshold", "50", "--bind-leases-to-process"], base))
+                    "--priority-threshold", "50"], base))
                 wait_until(socket.exists, services, timeout=30)
             workers = {}
             for role in roles:
@@ -523,7 +525,8 @@ def collect(args, mode, output):
             if services:
                 report["service_cpu_after"] = process_cpu_snapshot(services[0].pid)
                 report["cpu_cost"]["service"] = service_cpu_cost(report["service_cpu_before"], report["service_cpu_after"])
-                command = [str(args.build / "bin/glimmer_control_client"), "--socket", str(socket), "metrics"]
+                command = [str(args.build / "bin/glimmer_control_client"), "--execution", "--socket", str(socket),
+                           "metrics"]
                 metrics = subprocess.run(command, env=base, capture_output=True, text=True, check=True, timeout=10)
                 (output / "scheduler.metrics").write_text(metrics.stdout, encoding="utf-8")
                 validate_scheduler_metrics(metrics.stdout)
@@ -564,7 +567,7 @@ def run(args):
                  *(SMOKE / name for name in ("measurements.py", "run_persistent_mlp_handoff.py",
                                             "run_overhead_baseline.py", "run_slo_validation.py")),
                  args.build / "lib/libglimmer_cuda_interceptor.so",
-                 args.build / "bin/glimmer_control_service", args.build / "bin/glimmer_control_client",
+                 args.build / "bin/glimmer_task_execution_service", args.build / "bin/glimmer_control_client",
                  args.export / "export.json"]
         report["fingerprints"] = {str(path): sha256(path) for path in paths}
         if args.role != "training":

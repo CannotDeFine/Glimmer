@@ -255,12 +255,14 @@ def run(arguments):
                 return process
             base = clean_environment()
             base.update(OMP_NUM_THREADS="2", MKL_NUM_THREADS="2", OPENBLAS_NUM_THREADS="2")
-            service = spawn([str(arguments.build / "bin/glimmer_control_service"), "--socket", str(socket),
-                             "--quota-bytes", "4294967296", "--execution-mode", "remote",
-                             "--lease-timeout-ms", "5000", "--max-queued-tasks", "256",
+            # Cooperative claims use the execution protocol, which only the
+            # task execution service serves; the launch-lease service rejects them.
+            service = spawn([str(arguments.build / "bin/glimmer_task_execution_service"),
+                             "--socket", str(socket), "--quota-bytes", "4294967296",
+                             "--max-queued-tasks", "256",
                              "--max-concurrent-tasks", "1", "--scheduler-policy", "priority",
                              "--priority-reserved-slots", "0", "--priority-threshold", "50",
-                             "--bind-leases-to-process", "--trace-scheduler"], "service", base)
+                             "--trace-scheduler"], "service", base)
             wait_until(socket.exists, [service])
             processes = {}
             for name, role, priority, work in (("low", "training", 10, 2), ("high", "inference", 100, 1)):
@@ -307,7 +309,7 @@ def run(arguments):
             if service.poll() is not None:
                 raise RuntimeError("control service exited prematurely")
             metrics_command = [str(arguments.build / "bin/glimmer_control_client"),
-                               "--socket", str(socket), "metrics"]
+                               "--execution", "--socket", str(socket), "metrics"]
             report["commands"].append({"role": "metrics", "argv": metrics_command, "environment": {}})
             metrics = subprocess.run(metrics_command, env=base, capture_output=True, text=True,
                                      check=True, timeout=10)

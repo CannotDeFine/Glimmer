@@ -254,6 +254,10 @@ class RunnerTest(unittest.TestCase):
 
                 def spawn(command, **kwargs):
                     role = command[command.index("--role") + 1] if "--role" in command else "service"
+                    if role == "service":
+                        # Cooperative claims need the execution protocol's service.
+                        self.assertEqual(pathlib.Path(command[0]).name, "glimmer_task_execution_service")
+                        self.assertNotIn("--execution-mode", command)
                     process = mock.Mock(pid=100 + len(children), returncode=0)
                     process.poll.return_value = 0 if role == "inference" else None
                     process.wait.return_value = 0
