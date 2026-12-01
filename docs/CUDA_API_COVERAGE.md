@@ -72,6 +72,19 @@ default three worker blocks: pooled retreat and resume, and correct public
 SGEMM and cuBLASLt results with the expected calls replaced. Performance and
 whole-device participation were not measured there.
 
+In the BERT example's qualification on that A100, training replaced the
+expected 432 SGEMM and 216 cuBLASLt calls, and ONNX inference ran unchanged.
+The training loss and gradients met the fixed native tolerance. The owned
+kernel does not reproduce A100 cuBLAS summation order, and some logits and
+updated parameters exceeded that tolerance. A native run with
+`CUBLAS_WORKSPACE_CONFIG=:0:0`, which selects other cuBLAS algorithms, exceeded
+it by a similar amount. On 8.0 those tensors must therefore stay within 1.5
+times the deviation of one such native control run from the same
+qualification; see
+[training_comparison.py](../examples/framework_workloads/bert/training_comparison.py).
+On 7.0 the fixed tolerance still applies to every tensor. Whole-device
+participation and performance were not measured for BERT.
+
 The private CUTLASS GEMM provider has one image for compute capability 7.0 and
 one for 8.0; every other device is rejected. Both use strict FP32 or FP16 SIMT
 arithmetic without tensor cores. The 8.0 image stages FP32 operands with

@@ -20,6 +20,7 @@ import run_bert_baseline as baseline
 import onnx_bert_workload as onnx_workload
 import profile_bert as profiler
 import run_bert_qualification as qualification
+import training_comparison as comparison
 
 
 class BertContractTest(unittest.TestCase):
@@ -205,15 +206,186 @@ class BertContractTest(unittest.TestCase):
 
     def test_qualification_accepts_only_one_complete_v100_or_a100(self):
         self.assertEqual(qualification.device_identity("GPU-a, Tesla V100-PCIE-16GB, 560.35.05"),
-                         ("GPU-a", 80))
+                         ("GPU-a", "V100"))
         self.assertEqual(qualification.device_identity("GPU-b, NVIDIA A100 80GB PCIe, 560.35.05"),
-                         ("GPU-b", 108))
+                         ("GPU-b", "A100"))
+        self.assertEqual(qualification.DEVICE_SMS, {"V100": 80, "A100": 108})
         for gpu in ("GPU-c, NVIDIA A100 80GB PCIe, 560.35.05\nGPU-d, NVIDIA A100 80GB PCIe, 560.35.05",
                     "GPU-e, NVIDIA A10, 560.35.05", "GPU-f, NVIDIA H100 PCIe, 560.35.05",
                     "GPU-g, NVIDIA A1000, 560.35.05", "MIG-h, NVIDIA A100 80GB PCIe, 560.35.05",
                     "GPU-i, NVIDIA A100 80GB PCIe"):
             with self.subTest(gpu=gpu), self.assertRaises(ValueError):
                 qualification.device_identity(gpu)
+
+    @staticmethod
+    def comparison_statistics(start=16.0, end=0.3, parameter=7.4, elements=89, max_l2=1.0,
+                              median_l2=2.2e-8, loss=5e-4, gradient=0.28):
+        return {"loss_ratio": loss, "gradient_worst_ratio": gradient,
+                "logits": {"start_logits": {"worst_ratio": start, "relative_l2": 1e-3},
+                           "end_logits": {"worst_ratio": end, "relative_l2": 1.3e-5}},
+                "parameters": {"worst_ratio": parameter, "out_of_tolerance_elements": elements,
+                               "max_relative_l2": max_l2, "median_relative_l2": median_l2}}
+
+    def test_training_variance_criterion_keeps_loss_and_gradients_strict(self):
+        control = self.comparison_statistics(start=15.4, end=16.9, parameter=11.3, elements=225,
+                                             max_l2=2.07, median_l2=2.1e-8, gradient=0.25)
+        accepted = comparison.verdict(self.comparison_statistics(), control)
+        self.assertEqual(accepted["margin"], 1.5)
+        self.assertEqual((accepted["rtol"], accepted["atol"]), (2e-4, 2e-5))
+        rejected = {
+            "loss": self.comparison_statistics(loss=1.01),
+            "gradient": self.comparison_statistics(gradient=1.01),
+            "start logits": self.comparison_statistics(start=23.2),
+            "parameter ratio": self.comparison_statistics(parameter=17.0),
+            "parameter elements": self.comparison_statistics(elements=338),
+            "parameter maximum L2": self.comparison_statistics(max_l2=3.11),
+            "parameter median L2": self.comparison_statistics(median_l2=3.2e-8),
+            "wrong GEMM": self.comparison_statistics(loss=4e3, gradient=5e4, start=1e5),
+        }
+        for name, candidate in rejected.items():
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                comparison.verdict(candidate, control)
+        # A logit within the fixed tolerance needs no native variance to pass.
+        comparison.verdict(self.comparison_statistics(end=0.9),
+                           self.comparison_statistics(end=0.0, parameter=11.3, elements=225,
+                                                      max_l2=2.07, median_l2=2.1e-8))
+        for name, bad_control in {
+                "unchanged control": self.comparison_statistics(parameter=0.0),
+                "control gradient": self.comparison_statistics(gradient=1.5)}.items():
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                comparison.verdict(self.comparison_statistics(), bad_control)
+        # A start-logit worst ratio inside the bound does not excuse a larger relative L2.
+        wide = self.comparison_statistics()
+        wide["logits"]["start_logits"]["relative_l2"] = 1.6e-3
+        with self.assertRaises(ValueError):
+            comparison.verdict(wide, control)
+        malformed = self.comparison_statistics()
+        malformed["parameters"]["out_of_tolerance_elements"] = True
+        with self.assertRaises(ValueError):
+            comparison.verdict(malformed, control)
+        malformed = self.comparison_statistics()
+        malformed["logits"].pop("end_logits")
+        with self.assertRaises(ValueError):
+            comparison.verdict(malformed, control)
+
+    def test_variance_controls_use_snapshots_and_an_alternate_native_algorithm(self):
+        self.assertEqual(qualification.VARIANCE_CONTROLS[:3], (("native", "training"),
+                         ("native-alternate", "training"), ("cooperative", "training")))
+        for mode, expected in (("native", False), ("native-alternate", True), ("cooperative", True)):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                root = pathlib.Path(temporary) / "control"
+                args = argparse.Namespace(build=pathlib.Path("/build"), python=pathlib.Path("/python"),
+                                          assets=pathlib.Path("/assets"), reference=pathlib.Path("/reference"),
+                                          uses_variance_criterion=True)
+                with mock.patch.object(qualification, "check_gpu", side_effect=RuntimeError("foreign GPU")):
+                    with self.assertRaises(RuntimeError):
+                        qualification.collect(args, mode, "training", root)
+                report = json.loads((root / "control.json").read_text())
+                self.assertEqual("--snapshot" in report["command"], expected)
+                self.assertEqual("--reference" in report["command"], not expected)
+                self.assertEqual(report["environment"].get("CUBLAS_WORKSPACE_CONFIG"),
+                                 ":0:0" if mode == "native-alternate" else None)
+                self.assertEqual("LD_PRELOAD" in report["environment"], mode == "cooperative")
+
+    def test_snapshot_controls_check_selection_and_reference_identity(self):
+        result = self.qualification_result()
+        result.pop("numerical_comparison")
+        log = self.qualification_log()
+        self.assertEqual(qualification.validate_control(result, "cooperative", "training", log, True),
+                         qualification.SELECTIONS)
+        with self.assertRaises(ValueError):
+            qualification.validate_control(result, "cooperative", "training", "", True)
+        with self.assertRaises(ValueError):
+            qualification.validate_control(result, "native-alternate", "training", log, True)
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = pathlib.Path(temporary)
+            (folder / "snapshot.pt").write_bytes(b"snapshot")
+            reference = {key: f"identity-{key}" for key in comparison.IDENTITY}
+            candidate = dict(reference, snapshot_sha256=contract.sha256(folder / "snapshot.pt"))
+            qualification.validate_snapshot(candidate, folder, reference)
+            for change in ({"environment": "other"}, {"snapshot_sha256": "0" * 64},
+                           {"numerical_comparison": {}}):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    qualification.validate_snapshot(dict(candidate, **change), folder, reference)
+
+    def test_training_comparison_requires_the_alternate_algorithm_control(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = pathlib.Path(temporary)
+            (output / "native-alternate-training").mkdir()
+            args = argparse.Namespace(python=pathlib.Path("/python"), reference=pathlib.Path("/reference"))
+            for environment in ({}, {"CUBLAS_WORKSPACE_CONFIG": ":4096:8"}):
+                (output / "native-alternate-training/control.json").write_text(
+                    json.dumps({"status": "ok", "environment": environment}))
+                with self.subTest(environment=environment), \
+                        mock.patch.object(qualification.subprocess, "run") as spawn, \
+                        self.assertRaises(ValueError):
+                    qualification.compare_training(args, output)
+                spawn.assert_not_called()
+
+    def test_training_comparison_failures_never_pass(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = pathlib.Path(temporary)
+            (output / "native-alternate-training").mkdir()
+            (output / "native-alternate-training/control.json").write_text(json.dumps(
+                {"status": "ok", "environment": dict(qualification.ALTERNATE_CUBLAS)}))
+            args = argparse.Namespace(python=pathlib.Path("/python"), reference=pathlib.Path("/reference"))
+            for returncode, stdout in ((1, json.dumps({"status": "ok"})),
+                                       (0, json.dumps({"status": "failed", "error": "bound"})),
+                                       (0, "Traceback: not JSON"), (0, json.dumps(["ok"]))):
+                completed = mock.Mock(returncode=returncode, stdout=stdout, stderr="trace")
+                with self.subTest(returncode=returncode, stdout=stdout), \
+                        mock.patch.object(qualification.subprocess, "run", return_value=completed), \
+                        self.assertRaises(ValueError):
+                    qualification.compare_training(args, output)
+
+    def test_qualification_selects_the_training_criterion_by_device(self):
+        for gpu, controls, compares, status in (
+                ("GPU-a, Tesla V100-PCIE-16GB, 560.35.05", qualification.CONTROLS, False,
+                 "correctness_and_selection_verified_full_device_pending"),
+                ("GPU-b, NVIDIA A100 80GB PCIe, 560.35.05", qualification.VARIANCE_CONTROLS, True,
+                 "correctness_within_native_variance_and_selection_verified_full_device_pending")):
+            with self.subTest(gpu=gpu), tempfile.TemporaryDirectory() as temporary:
+                root = pathlib.Path(temporary)
+                for name in ("reference", "export", "assets", "build/lib"):
+                    (root / name).mkdir(parents=True)
+                for name in ("reference/snapshot.pt", "reference/result.json", "python",
+                             "build/lib/libglimmer_cuda_interceptor.so"):
+                    (root / name).write_bytes(b"x")
+                reference = dict(status="ok", role="training", profile=contract.PROFILE["training"],
+                                 warmup=1, iterations=2,
+                                 snapshot_sha256="digest")
+                (root / "reference/result.json").write_text(json.dumps(reference))
+                args = argparse.Namespace(output=root / "qualification", build=root / "build",
+                                          assets=root / "assets", export=root / "export",
+                                          reference=root / "reference", python=root / "python",
+                                          timeout=1)
+                collected = []
+
+                def collect(args, mode, role, folder):
+                    collected.append((mode, role))
+                    folder.mkdir()
+                    (folder / "control.json").write_text("{}")
+                    return {"status": "ok", "actual_blas_selections": {}}
+
+                with mock.patch.object(qualification, "optimized_build", return_value={}), \
+                        mock.patch.object(qualification, "validate_assets", return_value={}), \
+                        mock.patch.object(qualification, "validate_export"), \
+                        mock.patch.object(qualification, "check_gpu", return_value={}), \
+                        mock.patch.object(qualification, "EXAMPLE", root), \
+                        mock.patch.object(qualification, "SMOKE", root), \
+                        mock.patch.object(qualification, "sha256", return_value="digest"), \
+                        mock.patch.object(qualification.subprocess, "run",
+                                          return_value=mock.Mock(stdout=gpu + "\n")), \
+                        mock.patch.object(qualification, "collect", side_effect=collect), \
+                        mock.patch.object(qualification, "compare_training",
+                                          return_value={"status": "ok"}) as compare, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(qualification.run(args), 0)
+                report = json.loads((args.output / "qualification.json").read_text())
+                self.assertEqual(tuple(collected), controls)
+                self.assertEqual(compare.called, compares)
+                self.assertEqual(report["status"], status)
+                self.assertEqual("training_comparison" in report, compares)
 
     def test_qualification_foreign_process_rejection_precedes_application(self):
         with tempfile.TemporaryDirectory() as temporary:

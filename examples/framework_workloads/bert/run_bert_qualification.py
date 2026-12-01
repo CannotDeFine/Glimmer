@@ -12,9 +12,16 @@ from onnx_bert_workload import validate_export
 from run_bert_baseline import EXAMPLE, ROOT, SMOKE, environment, optimized_build, validate_result
 from run_bert_colocation import check_gpu
 from run_bert_handoff import stop_group
+from training_comparison import IDENTITY, VARIANCE_STATUS
 
 CONTROLS = (("native", "training"), ("cooperative", "training"),
             ("native", "inference"), ("cooperative", "inference"))
+# On the A100 a second native training run with another valid cuBLAS
+# algorithm measures native summation-order variance; see training_comparison.
+VARIANCE_CONTROLS = (("native", "training"), ("native-alternate", "training"),
+                     ("cooperative", "training"), ("native", "inference"),
+                     ("cooperative", "inference"))
+ALTERNATE_CUBLAS = {"CUBLAS_WORKSPACE_CONFIG": ":0:0"}
 SELECTIONS = {"persistent_sgemm": 432, "persistent_lt_bias": 216}
 # Complete-device SM counts of the GPUs whose owned SGEMM is qualified.
 DEVICE_SMS = {"V100": 80, "A100": 108}
@@ -27,15 +34,26 @@ def device_identity(gpu):
     models = [name for name in DEVICE_SMS if name in words]
     if len(gpu.splitlines()) != 1 or len(models) != 1 or not fields[0].startswith("GPU-"):
         raise ValueError("this qualification requires one V100 or A100 at index 0")
-    return fields[0], DEVICE_SMS[models[0]]
+    return fields[0], models[0]
 
 
-def validate_control(result, mode, role, log):
+def validate_snapshot(result, folder, reference):
+    """Check a snapshot-only training result against the native reference identity."""
+    if (any(result.get(key) != reference.get(key) for key in IDENTITY)
+            or "numerical_comparison" in result
+            or result.get("snapshot_sha256") != sha256(folder / "snapshot.pt")):
+        raise ValueError("snapshot training result does not match the native reference identity")
+
+
+def validate_control(result, mode, role, log, snapshot=False):
     validate_result(result, role, 2)
     if result.get("warmup") != 1 or result.get("seed") != SEED or result.get("dtype") != "float32":
         raise ValueError("the fixed application configuration changed")
     counts = {name: log.count(f"[glimmer] {name} accepted=1") for name in SELECTIONS}
-    if role == "training":
+    if role == "training" and snapshot:
+        if mode == "cooperative" and counts != SELECTIONS:
+            raise ValueError("the pinned training BLAS replacement inventory changed")
+    elif role == "training":
         comparison = result.get("numerical_comparison", {})
         checks = comparison.get("checks", [])
         if (not isinstance(checks, list) or any(not isinstance(name, str) for name in checks)
@@ -53,17 +71,24 @@ def validate_control(result, mode, role, log):
           or result.get("validation") != {"reference": "native PyTorch logits", "rtol": 2e-4,
                                           "atol": 2e-5, "checked_requests": 2}):
         raise ValueError("complete native-PyTorch ONNX output validation is required")
-    if (mode == "native" or role == "inference") and any(counts.values()):
+    if (mode != "cooperative" or role == "inference") and any(counts.values()):
         raise ValueError("unexpected replacement in a native application path")
     return counts
 
 
-def command(args, role, output):
+def command(args, role, output, snapshot=False):
     application = EXAMPLE / ("bert_workload.py" if role == "training" else "onnx_bert_workload.py")
     argv = [str(args.python), "-B", str(application), "--assets", str(args.assets),
             "--output", str(output), "--warmup", "1", "--iterations", "2"]
-    return argv + (["--role", role, "--reference", str(args.reference)] if role == "training"
-                   else ["--export", str(args.export)])
+    if role != "training":
+        return argv + ["--export", str(args.export)]
+    return argv + ["--role", role] + (["--snapshot"] if snapshot
+                                      else ["--reference", str(args.reference)])
+
+
+def uses_snapshot(args, mode, role):
+    """Under the variance criterion, only native training keeps the in-app strict check."""
+    return getattr(args, "uses_variance_criterion", False) and role == "training" and mode != "native"
 
 
 def mapped_vendor_libraries(pid):
@@ -83,12 +108,15 @@ def mapped_vendor_libraries(pid):
 
 def collect(args, mode, role, folder):
     folder.mkdir()
-    env = environment(mode, args.build)
+    snapshot = uses_snapshot(args, mode, role)
+    env = environment("native" if mode == "native-alternate" else mode, args.build)
     env.update(CUDA_VISIBLE_DEVICES="0", CUDA_DEVICE_ORDER="PCI_BUS_ID")
+    if mode == "native-alternate":
+        env.update(ALTERNATE_CUBLAS)
     if mode == "cooperative":
         env["GLIMMER_TRACE_KERNEL_LAUNCHES"] = "1"
     report = {"status": "failed", "mode": mode, "role": role,
-              "command": command(args, role, folder / "application"), "environment": env,
+              "command": command(args, role, folder / "application", snapshot), "environment": env,
               "diagnostic_only": True, "full_card_acceptance": False,
               "performance_acceptance": False, "preemption_acceptance": False}
     vendor_paths = set()
@@ -119,7 +147,9 @@ def collect(args, mode, role, folder):
         result_path = folder / "application/result.json"
         result = json.loads(result_path.read_text())
         report["actual_blas_selections"] = validate_control(
-            result, mode, role, (folder / "application.log").read_text())
+            result, mode, role, (folder / "application.log").read_text(), snapshot)
+        if snapshot:
+            validate_snapshot(result, folder / "application", args.reference_result)
         if (result.get("environment", {}).get("device_uuid", "").removeprefix("GPU-")
                 != args.device_uuid.removeprefix("GPU-")):
             raise ValueError("application used a different GPU")
@@ -137,6 +167,32 @@ def collect(args, mode, role, folder):
     return report
 
 
+def compare_training(args, output):
+    """Bound cooperative training by the same run's native-alternate control (uses args.python)."""
+    control = json.loads((output / "native-alternate-training/control.json").read_text())
+    if control.get("status") != "ok" or any(control["environment"].get(key) != value
+                                            for key, value in ALTERNATE_CUBLAS.items()):
+        raise ValueError("the native-alternate control is missing or used the default algorithms")
+    command = [str(args.python), "-B", str(EXAMPLE / "training_comparison.py"),
+               "--reference", str(args.reference),
+               "--control", str(output / "native-alternate-training/application"),
+               "--candidate", str(output / "cooperative-training/application")]
+    completed = subprocess.run(command, capture_output=True, text=True, timeout=600)
+    try:
+        comparison = json.loads(completed.stdout)
+    except json.JSONDecodeError:
+        comparison = {"error": completed.stderr.strip()[-500:] or "no comparison report"}
+    if completed.returncode or not isinstance(comparison, dict) or comparison.get("status") != "ok":
+        error = comparison.get("error") if isinstance(comparison, dict) else None
+        raise ValueError(f"training comparison failed: {error}")
+    comparison["snapshot_sha256"] = {
+        name: sha256(folder / "snapshot.pt") for name, folder in (
+            ("reference", args.reference),
+            ("control", output / "native-alternate-training/application"),
+            ("candidate", output / "cooperative-training/application"))}
+    return comparison
+
+
 def run(args):
     args.output.mkdir(parents=True, exist_ok=False)
     report = {"status": "failed", "controls": [], "diagnostic_only": True,
@@ -147,7 +203,7 @@ def run(args):
         report["build_configuration"] = optimized_build(args.build)
         assets = validate_assets(args.assets)
         validate_export(args.export, assets)
-        reference = json.loads((args.reference / "result.json").read_text())
+        reference = args.reference_result = json.loads((args.reference / "result.json").read_text())
         if (reference.get("status") != "ok" or reference.get("role") != "training"
                 or reference.get("profile") != PROFILE["training"]
                 or reference.get("warmup") != 1 or reference.get("iterations") != 2
@@ -155,7 +211,8 @@ def run(args):
             raise ValueError("a complete identity-bound native training reference is required")
         names = ("bert_contract.py", "bert_workload.py", "onnx_bert_workload.py", "export_bert.py",
                  "bert_colocation_worker.py", "run_bert_baseline.py", "run_bert_colocation.py",
-                 "run_bert_handoff.py", "verify_bert_handoff.py", "run_bert_qualification.py")
+                 "run_bert_handoff.py", "verify_bert_handoff.py", "run_bert_qualification.py",
+                 "training_comparison.py")
         helpers = ("run_overhead_baseline.py", "run_slo_validation.py", "measurements.py",
                    "run_persistent_mlp_handoff.py")
         paths = [*(EXAMPLE / name for name in names), *(SMOKE / name for name in helpers),
@@ -170,9 +227,14 @@ def run(args):
         gpu = subprocess.run(["nvidia-smi", "--id=0", "--query-gpu=uuid,name,driver_version",
                               "--format=csv,noheader"], check=True, capture_output=True,
                              text=True, timeout=10).stdout.strip()
-        args.device_uuid, report["expected_useful_compute_sms"] = device_identity(gpu)
+        args.device_uuid, model = device_identity(gpu)
         report["gpu_identity"] = gpu
-        for mode, role in CONTROLS:
+        report["expected_useful_compute_sms"] = DEVICE_SMS[model]
+        # The owned SGEMM mirrors V100 cuBLAS split-K only; see training_comparison.
+        args.uses_variance_criterion = model == "A100"
+        report["training_criterion"] = ("native algorithm variance" if args.uses_variance_criterion
+                                        else "fixed native tolerance")
+        for mode, role in VARIANCE_CONTROLS if args.uses_variance_criterion else CONTROLS:
             name = f"{mode}-{role}"
             report["active_control"] = name
             write_json(args.output / "qualification.json", report)
@@ -181,10 +243,14 @@ def run(args):
             report["controls"].append({"name": name, "status": control["status"],
                 "report_sha256": sha256(args.output / name / "control.json"),
                 "actual_blas_selections": control["actual_blas_selections"]})
+        if args.uses_variance_criterion:
+            report["active_control"] = "training-comparison"
+            report["training_comparison"] = compare_training(args, args.output)
         if any(sha256(path) != digest for path, digest in report["fingerprints"].items()):
             raise ValueError("application, runtime or reference changed during qualification")
         report.pop("active_control")
-        report["status"] = "correctness_and_selection_verified_full_device_pending"
+        report["status"] = (VARIANCE_STATUS if args.uses_variance_criterion
+                            else "correctness_and_selection_verified_full_device_pending")
     except Exception as error:
         report["error"] = f"{type(error).__name__}: {error}"
     finally:
