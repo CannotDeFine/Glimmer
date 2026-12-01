@@ -50,8 +50,14 @@ def application_command(args, role, output, configuration):
     command = [str(args.python), "-B", str(EXAMPLE / app), "--assets", str(args.assets),
                "--output", str(output / role), "--warmup", "1", "--iterations", "2",
                "--ready-file", str(output / f"{role}.ready.json"), "--start-file", str(output / f"{role}.start")]
-    command += (["--role", "training", "--snapshot", "--reference", str(args.reference)] if role == "low"
-                else ["--export", str(args.export)])
+    if role != "low":
+        command += ["--export", str(args.export)]
+    elif getattr(args, "qualification", None) is None:
+        command += ["--role", "training", "--snapshot", "--reference", str(args.reference)]
+    else:
+        # On 8.0 the verifier compares the snapshot with the qualification's
+        # solo cooperative run; the fixed native tolerance does not apply.
+        command += ["--role", "training", "--snapshot"]
     if args.worker and (role != "high" or getattr(args, "high_timeline_boundary", "runtime-markers") == "runtime-markers"):
         command.append("--profile-cuda")
     return command
@@ -161,7 +167,11 @@ def collect(args):
                  "run_bert_baseline.py", "run_bert_handoff.py", "verify_bert_handoff.py",
                  "bert_colocation_worker.py", "run_bert_colocation.py")]
         paths += [SMOKE / "run_persistent_mlp_handoff.py", args.build / "lib/libglimmer_cuda_interceptor.so",
-                  args.reference / "result.json", args.reference / "snapshot.pt", args.export / "export.json"]
+                  args.reference / "result.json", args.reference / "snapshot.pt", args.export / "export.json",
+                  EXAMPLE / "training_comparison.py"]
+        if getattr(args, "qualification", None) is not None:
+            paths += [args.qualification / "qualification.json",
+                      args.qualification / "cooperative-training/application/snapshot.pt"]
         report["fingerprints"] = {str(path): sha256(path) for path in paths}
         with contextlib.ExitStack() as resources:
             temporary = resources.enter_context(tempfile.TemporaryDirectory(prefix="glimmer-bert-"))
@@ -259,7 +269,23 @@ def profile_command(args, nsys, output):
             "--high-workload", getattr(args, "high_workload", "original"),
             "--high-requests", str(getattr(args, "high_requests", 20)),
             "--high-period-ms", str(getattr(args, "high_period_ms", 100)),
+            *(["--qualification", str(args.qualification)]
+              if getattr(args, "qualification", None) is not None else []),
             "--output", str(output / "application")]
+
+
+def require_device_oracle(args):
+    """An A100 needs its qualification's cooperative oracle; a V100 keeps the native tolerance."""
+    # Imported here: the qualification runner imports this module.
+    from run_bert_qualification import device_identity
+
+    gpu = subprocess.run(["nvidia-smi", "--id=0", "--query-gpu=uuid,name,driver_version",
+                          "--format=csv,noheader"], check=True, capture_output=True,
+                         text=True, timeout=10).stdout.strip()
+    _, model = device_identity(gpu)
+    if (model == "A100") != (getattr(args, "qualification", None) is not None):
+        raise ValueError("--qualification is required on an A100 and not accepted on a V100")
+    return model
 
 
 def run(args):
@@ -267,13 +293,15 @@ def run(args):
     report = {"status": "failed", "diagnostic_only": True, "performance_acceptance": False}
     try:
         optimized_build(args.build)
+        require_device_oracle(args)
         nsys = shutil.which(args.nsys)
         if not nsys:
             raise RuntimeError("Nsight Systems is required for independent physical proof")
         unprofiled = argparse.Namespace(**vars(args))
         unprofiled.output = args.output / "unprofiled"
         collect(unprofiled)
-        report["unprofiled_numerics"] = validate_colocation(unprofiled.output, args.reference)[3]
+        report["unprofiled_numerics"] = validate_colocation(unprofiled.output, args.reference,
+                                                            args.qualification)[3]
         profiled = args.output / "profiled"
         profiled.mkdir()
         run_bounded([nsys, "--version"], profiled / "nsys-version.log", 30)
@@ -281,7 +309,8 @@ def run(args):
         report["profile_command"] = command
         write_json(args.output / "handoff.json", report)
         run_bounded(command, profiled / "profile.log", 900)
-        report["profiled_correctness"] = verify(profiled / "application", profiled / "timeline.sqlite", args.reference)
+        report["profiled_correctness"] = verify(profiled / "application", profiled / "timeline.sqlite",
+                                                args.reference, args.qualification)
         report["status"] = "ok"
         report["scope"] = "unchanged BERT training / native ONNX inference kernel-task handoff, not whole-request isolation"
     except Exception as error:
@@ -307,10 +336,14 @@ def main():
     parser.add_argument("--high-workload", choices=HIGH_WORKLOADS, default="original")
     parser.add_argument("--high-requests", type=int, default=20, help="periodic diagnostic requests, at most 100")
     parser.add_argument("--high-period-ms", type=int, default=100, help="periodic diagnostic arrival period")
+    parser.add_argument("--qualification", type=pathlib.Path,
+                        help="passing A100 qualification against the same reference (required on 8.0)")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     for name in ("assets", "export", "reference", "output", "build"):
         setattr(args, name, getattr(args, name).resolve())
+    if args.qualification is not None:
+        args.qualification = args.qualification.resolve()
     args.python = args.python.absolute()
     if args.worker:
         collect(args)

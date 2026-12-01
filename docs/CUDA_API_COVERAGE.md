@@ -85,6 +85,15 @@ qualification; see
 On 7.0 the fixed tolerance still applies to every tensor. Whole-device
 participation and performance were not measured for BERT.
 
+In the BERT priority handoff on that A100, the low-priority training stopped
+partway through owned SGEMM launches and resumed after native ONNX kernels ran.
+Its final tensors were bitwise identical to a solo cooperative run. The
+handoff verifier still rejects the run. Its proof needs a high-priority request
+that arrives after a low-priority launch has started computing. On the A100,
+the 9216-tile launch that releases the inference ends about 6.3 ms later, just
+before the inference's first request. Every observed stop followed a request
+that arrived while the next low-priority launch was still starting.
+
 The private CUTLASS GEMM provider has one image for compute capability 7.0 and
 one for 8.0; every other device is rejected. Both use strict FP32 or FP16 SIMT
 arithmetic without tensor cores. The 8.0 image stages FP32 operands with

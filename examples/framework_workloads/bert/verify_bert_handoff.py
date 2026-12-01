@@ -10,6 +10,7 @@ import sqlite3
 import sys
 
 from bert_contract import sha256, write_json
+from training_comparison import VARIANCE_STATUS
 from run_bert_baseline import EXAMPLE, SMOKE
 
 sys.path.insert(0, str(SMOKE))
@@ -18,8 +19,20 @@ from measurements import validate_scheduler_metrics
 
 OWNED = "glimmer_persistent_sgemm"
 HIGH_BOUNDARIES = ("runtime-markers", "fixed-inventory")
+# Pinned to the V100 inventory that HIGH_REQUEST_SHA256 fingerprints.
 HIGH_KERNELS_PER_REQUEST = 323
+# ONNX Runtime CUDA kernels per unchanged BERT request, measured per GPU model.
+DEVICE_HIGH_KERNELS = {"V100": HIGH_KERNELS_PER_REQUEST, "A100": 322}
 HIGH_REQUEST_SHA256 = "545ccb3c163199adf65ae60e7644205f3a42149fc3b72bedec658e1173ab6501"
+
+
+def high_kernels_per_request(device):
+    """Return the measured ONNX request inventory for one CUDA device name."""
+    words = device.replace("-", " ").split() if isinstance(device, str) else []
+    models = [name for name in DEVICE_HIGH_KERNELS if name in words]
+    if len(models) != 1:
+        raise ValueError("no measured ONNX kernel inventory for this GPU")
+    return DEVICE_HIGH_KERNELS[models[0]]
 
 
 def fixed_inference_work(kernels, markers, requests=2):
@@ -228,7 +241,20 @@ def validate_periodic_high(directory, manifest, high, native):
         raise ValueError("periodic high did not complete its full declared inventory")
 
 
-def validate_colocation(directory, reference):
+def cooperative_snapshot(qualification, reference):
+    """Return the solo cooperative training snapshot digest of a passing A100 qualification."""
+    report = json.loads((qualification / "qualification.json").read_text())
+    comparison = report.get("training_comparison", {})
+    digests = comparison.get("snapshot_sha256", {})
+    candidate = qualification / "cooperative-training/application/snapshot.pt"
+    if (report.get("status") != VARIANCE_STATUS or comparison.get("status") != "ok"
+            or digests.get("reference") != sha256(reference / "snapshot.pt")
+            or digests.get("candidate") != sha256(candidate)):
+        raise ValueError("a passing A100 qualification against the same native reference is required")
+    return candidate
+
+
+def validate_colocation(directory, reference, qualification=None):
     manifest = json.loads((directory / "probe.json").read_text())
     if manifest.get("status") != "ok" or manifest.get("scheduler_drained") is not True:
         raise ValueError("co-location runner did not complete")
@@ -249,8 +275,9 @@ def validate_colocation(directory, reference):
                 "application_sha256", "contract_sha256", "inputs", "assets", "environment", "parameter_count")
     if (native.get("status") != "ok" or any(low.get(key) != native.get(key) for key in identity)
             or low.get("parameter_count") != 108893186 or low.get("iterations") != 2 or low.get("warmup") != 1
-            or low.get("numerical_comparison", {}).get("rtol") != 2e-4
-            or low.get("numerical_comparison", {}).get("atol") != 2e-5
+            or (qualification is None and (low.get("numerical_comparison", {}).get("rtol") != 2e-4
+                                           or low.get("numerical_comparison", {}).get("atol") != 2e-5))
+            or (qualification is not None and "numerical_comparison" in low)
             or (not periodic and (high.get("providers", [None])[0] != "CUDAExecutionProvider"
                 or high.get("validation") != {"reference": "native PyTorch logits", "rtol": 2e-4,
                                               "atol": 2e-5, "checked_requests": 2}))):
@@ -261,13 +288,20 @@ def validate_colocation(directory, reference):
         if sha256(path / "snapshot.pt") != result.get("snapshot_sha256"):
             raise ValueError("missing or changed training snapshot")
     import torch
-    expected = torch.load(reference / "snapshot.pt", map_location="cpu", weights_only=True)
+    # On 8.0 the owned SGEMM does not reproduce cuBLAS summation order, but it
+    # is deterministic: a retreated and resumed low run must equal its solo
+    # cooperative run bit for bit (see training_comparison for the native bound).
+    oracle = reference / "snapshot.pt" if qualification is None else cooperative_snapshot(qualification, reference)
+    expected = torch.load(oracle, map_location="cpu", weights_only=True)
     actual = torch.load(directory / "low/snapshot.pt", map_location="cpu", weights_only=True)
-    checks = low["numerical_comparison"]["checks"]
+    checks = list(expected) if qualification is not None else low["numerical_comparison"]["checks"]
     if len(expected) != 401 or expected.keys() != actual.keys() or len(checks) != 401 or set(checks) != set(expected):
         raise ValueError("incomplete training tensor inventory")
     for name in expected:
-        torch.testing.assert_close(actual[name], expected[name], rtol=2e-4, atol=2e-5, msg=name)
+        if qualification is None:
+            torch.testing.assert_close(actual[name], expected[name], rtol=2e-4, atol=2e-5, msg=name)
+        elif not torch.equal(actual[name], expected[name]):
+            raise ValueError(f"preempted training differs from its solo cooperative run: {name}")
     ready = {role: manifest[f"{role}_ready"] for role in ("low", "high")}
     if (not ready["low"]["device_uuid"] or ready["low"]["device_uuid"] != ready["high"]["device_uuid"]
             or any(results[role]["environment"]["device_uuid"] != ready[role]["device_uuid"] for role in ready)):
@@ -279,15 +313,22 @@ def validate_colocation(directory, reference):
     if {event["pid"] for event in check_physical_audits(low_text)} != {ready["low"]["pid"]}:
         raise ValueError("audit PID does not match the low application")
     summary = dict(training_tensor_checks=401,
+                   training_oracle=("fixed native tolerance" if qualification is None
+                                    else "bitwise solo cooperative A100 qualification snapshot"),
                    bitwise_equal=sum(torch.equal(actual[name], expected[name]) for name in expected),
                    inference_checked_requests=high_requests, scheduler_drained=True)
     return manifest, low_text, high_text, summary
 
 
-def verify(directory, timeline, reference):
-    manifest, low_text, high_text, summary = validate_colocation(directory, reference)
+def verify(directory, timeline, reference, qualification=None):
+    manifest, low_text, high_text, summary = validate_colocation(directory, reference, qualification)
     boundary = manifest.get("high_timeline_boundary", "runtime-markers")
     high_requests = declared_high_requests(manifest)
+    folder = "inference" if manifest.get("high_workload") == "periodic" else "high"
+    device = json.loads((directory / folder / "result.json").read_text()).get("environment", {}).get("device")
+    per_request = high_kernels_per_request(device)
+    if boundary == "fixed-inventory" and per_request != HIGH_KERNELS_PER_REQUEST:
+        raise ValueError("the fixed inference fingerprint is pinned to the V100 inventory")
     if boundary == "fixed-inventory" and manifest.get("high_workload", "original") == "original":
         high_result = json.loads((directory / "high/result.json").read_text())
         if (high_result.get("warmup") != 1 or high_result.get("iterations") != 2
@@ -296,12 +337,12 @@ def verify(directory, timeline, reference):
     with closing(sqlite3.connect(timeline.resolve().as_uri() + "?mode=ro", uri=True)) as database:
         low_gpu, high_gpu = read_timeline(database, manifest["low_ready"]["pid"], manifest["high_ready"]["pid"],
                                          boundary, high_requests)
-    if len(high_gpu) != high_requests * HIGH_KERNELS_PER_REQUEST:
+    if len(high_gpu) != high_requests * per_request:
         raise ValueError("declared measured ONNX kernel inventory differs")
     proof = physical_handoff(low_text, high_text, low_gpu, high_gpu,
                              manifest["low_release_ns"], manifest["high_release_ns"])
     return dict(status="ok", diagnostic_only=True, performance_acceptance=False, physical_handoff=proof,
-                high_timeline_boundary=boundary,
+                high_timeline_boundary=boundary, high_kernels_per_request=per_request,
                 high_workload=manifest.get("high_workload", "original"),
                 **summary, timeline_sha256=sha256(timeline))
 
@@ -312,10 +353,12 @@ def main():
     parser.add_argument("--timeline", type=pathlib.Path, required=True)
     parser.add_argument("--reference", type=pathlib.Path, required=True)
     parser.add_argument("--output", type=pathlib.Path, required=True)
+    parser.add_argument("--qualification", type=pathlib.Path,
+                        help="passing A100 qualification; selects its bitwise cooperative training oracle")
     args = parser.parse_args()
     report = {"status": "failed", "performance_acceptance": False}
     try:
-        report = verify(args.run, args.timeline, args.reference)
+        report = verify(args.run, args.timeline, args.reference, args.qualification)
     except Exception as error:
         report["error"] = f"{type(error).__name__}: {error}"
     write_json(args.output, report)

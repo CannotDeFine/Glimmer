@@ -379,6 +379,65 @@ class RunnerTest(unittest.TestCase):
             with self.subTest(count=count, period=period), self.assertRaises(ValueError):
                 runner.high_configuration(args)
 
+    def test_a100_low_snapshot_is_checked_against_its_qualification(self):
+        args = self.arguments(pathlib.Path("/output"))
+        configuration = runner.high_configuration(args)
+        args.qualification = pathlib.Path("/qualification")
+        low = runner.application_command(args, "low", args.output, configuration)
+        self.assertIn("--snapshot", low)
+        self.assertNotIn("--reference", low)
+        command = runner.profile_command(args, "/nsys", pathlib.Path("/profile"))
+        self.assertEqual(command[command.index("--qualification") + 1], "/qualification")
+        args.qualification = None
+        self.assertNotIn("--qualification", runner.profile_command(args, "/nsys", pathlib.Path("/profile")))
+        for gpu, qualification, accepted in (
+                ("GPU-a, NVIDIA A100 80GB PCIe, 560.35.05", pathlib.Path("/q"), True),
+                ("GPU-a, NVIDIA A100 80GB PCIe, 560.35.05", None, False),
+                ("GPU-b, Tesla V100-PCIE-16GB, 560.35.05", None, True),
+                ("GPU-b, Tesla V100-PCIE-16GB, 560.35.05", pathlib.Path("/q"), False)):
+            args.qualification = qualification
+            with self.subTest(gpu=gpu, qualification=qualification), \
+                    mock.patch.object(runner.subprocess, "run", return_value=mock.Mock(stdout=gpu + "\n")):
+                if accepted:
+                    runner.require_device_oracle(args)
+                else:
+                    with self.assertRaises(ValueError):
+                        runner.require_device_oracle(args)
+
+    def test_onnx_inventory_is_measured_per_gpu_model(self):
+        self.assertEqual(verify.high_kernels_per_request("Tesla V100-PCIE-16GB"), 323)
+        self.assertEqual(verify.high_kernels_per_request("NVIDIA A100 80GB PCIe"), 322)
+        for device in ("NVIDIA A10", "NVIDIA H100 PCIe", "", None):
+            with self.subTest(device=device), self.assertRaises(ValueError):
+                verify.high_kernels_per_request(device)
+
+    def test_a100_oracle_requires_a_passing_same_reference_qualification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / "reference").mkdir()
+            (root / "reference/snapshot.pt").write_bytes(b"native")
+            folder = root / "qualification/cooperative-training/application"
+            folder.mkdir(parents=True)
+            (folder / "snapshot.pt").write_bytes(b"cooperative")
+            report = {"status": verify.VARIANCE_STATUS, "training_comparison": {"status": "ok",
+                      "snapshot_sha256": {"reference": sha256(root / "reference/snapshot.pt"),
+                                          "candidate": sha256(folder / "snapshot.pt")}}}
+            path = root / "qualification/qualification.json"
+            path.write_text(json.dumps(report))
+            self.assertEqual(verify.cooperative_snapshot(root / "qualification", root / "reference"),
+                             folder / "snapshot.pt")
+            for change in ({"status": "correctness_and_selection_verified_full_device_pending"},
+                           {"training_comparison": {"status": "failed"}},
+                           {"training_comparison": dict(report["training_comparison"],
+                            snapshot_sha256={"reference": "0" * 64, "candidate": sha256(folder / "snapshot.pt")})}):
+                path.write_text(json.dumps(dict(report, **change)))
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    verify.cooperative_snapshot(root / "qualification", root / "reference")
+            path.write_text(json.dumps(report))
+            (folder / "snapshot.pt").write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                verify.cooperative_snapshot(root / "qualification", root / "reference")
+
     def test_explicit_shared_memory_selection_survives_profiler(self):
         args = self.arguments(pathlib.Path("/output"))
         args.control_transport = "shared_memory"
