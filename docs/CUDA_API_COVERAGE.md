@@ -76,27 +76,35 @@ In the BERT example's qualification on that A100, training replaced the
 expected 432 SGEMM and 216 cuBLASLt calls, and ONNX inference ran unchanged.
 The training loss and gradients met the fixed native tolerance. The owned
 kernel does not reproduce A100 cuBLAS summation order, and some logits and
-updated parameters exceeded that tolerance. A native run with
-`CUBLAS_WORKSPACE_CONFIG=:0:0`, which selects other cuBLAS algorithms, exceeded
-it by a similar amount. On 8.0 those tensors must therefore stay within 1.5
-times the deviation of one such native control run from the same
-qualification; see
+updated parameters exceeded that tolerance; native runs that select other
+cuBLAS algorithms exceed it by a similar amount, on varying tensors. On 8.0
+those tensors must therefore stay within 1.5 times the largest deviation of
+three native control runs from the same qualification, each with a different
+`CUBLAS_WORKSPACE_CONFIG`. Each statistic is bounded by its largest control
+value, and the start and end logits share one bound; see
 [training_comparison.py](../examples/framework_workloads/bert/training_comparison.py).
 On 7.0 the fixed tolerance still applies to every tensor. Whole-device
 participation and performance were not measured for BERT.
 
+The owned SGEMM accepts the standard BERT training profile (2 x 384 tokens)
+and an opt-in heavy profile (4 x 384 tokens, `--training-profile heavy`). The
+qualifications of both profiles passed on the A100 with the three-control
+criterion. The heavy profile is not qualified on a V100 (7.0).
+
 In the BERT priority handoff on that A100, the low-priority training stopped
-partway through owned SGEMM launches and resumed after native ONNX kernels ran.
-Its final tensors were bitwise identical to a solo cooperative run. With the
-diagnostic periodic inference option (20 requests, `--high-workload periodic
---high-timeline-boundary fixed-inventory`), the handoff verifier passed on a
-profiled, diagnostic-only run: a request that arrived after a running launch had
-computed its first tile stopped that launch at tile 6792 of 9216, and native
-ONNX kernels ran before it resumed. This makes no performance or whole-device
-claim. With the default single inference run, the verifier rejects the run.
-The 9216-tile launch that releases the inference ends about 6.3 ms later, just
-before the inference's first request, so its stops follow requests that
-arrived while the next launch was still starting.
+partway through owned SGEMM launches and resumed after native ONNX kernels ran,
+and its final tensors were bitwise identical to its solo cooperative run. On
+the standard profile, the 9216-tile launch that releases the single inference
+run ends about 6.3 ms later, just before the inference's first request, so the
+verifier rejects that run. The handoff runner therefore uses the heavy profile
+on an A100 unless `--training-profile` is given (the standard profile on a
+V100), and requires a native reference with the same profile. With those
+defaults, the profiled, diagnostic-only handoff passed the verifier: a request
+arriving 7.2 ms after a launch computed its first tile stopped it at tile 13219
+of 18432. The standard profile also passed with 20 periodic inference requests
+(`--high-workload periodic --high-timeline-boundary fixed-inventory`), run with
+the application source before the heavy profile was added. Neither makes a
+performance or whole-device claim.
 
 The private CUTLASS GEMM provider has one image for compute capability 7.0 and
 one for 8.0; every other device is rejected. Both use strict FP32 or FP16 SIMT
