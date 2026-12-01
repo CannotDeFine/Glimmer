@@ -198,8 +198,8 @@ void run(bool is_device_tool) {
     success(session.destroy_stream(stream.id));
     success(session.shutdown());
     std::cout << "Owned cuBLAS verified: values=" << checked
-              << "; transpose_pairs=9; pipelines=" << pipelines
-              << "; available_sms=80; public_integration=false; full_device_qualified=false; "
+              << "; transpose_pairs=9; pipelines=" << pipelines << "; available_sms=" << sms
+              << "; public_integration=false; full_device_qualified=false; "
               << "performance_qualified=false\n";
 }
 }  // namespace
