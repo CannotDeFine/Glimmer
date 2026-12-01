@@ -449,6 +449,11 @@ class RunnerTest(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "startup failed"):
                         runner.collect(args)
                 self.assertEqual(spawn.call_args.kwargs["start_new_session"], not worker)
+                # Cooperative claims need the execution protocol's service.
+                service = spawn.call_args.args[0]
+                self.assertEqual(pathlib.Path(service[0]).name, "glimmer_task_execution_service")
+                self.assertNotIn("--execution-mode", service)
+                self.assertNotIn("--bind-leases-to-process", service)
                 if worker:
                     process.terminate.assert_called_once()
                     kill.assert_not_called()

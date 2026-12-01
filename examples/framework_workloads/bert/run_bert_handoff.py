@@ -179,11 +179,12 @@ def collect(args):
                 return process
 
             base = environment("native", args.build)
-            service = spawn("service", [str(args.build / "bin/glimmer_control_service"), "--socket", str(socket),
-                "--quota-bytes", "12884901888", "--execution-mode", "remote", "--lease-timeout-ms", "5000",
+            # Cooperative claims use the execution protocol, which only the
+            # task execution service serves; the launch-lease service rejects them.
+            service = spawn("service", [str(args.build / "bin/glimmer_task_execution_service"),
+                "--socket", str(socket), "--quota-bytes", "12884901888",
                 "--max-queued-tasks", "256", "--max-concurrent-tasks", "1", "--scheduler-policy", "priority",
-                "--priority-reserved-slots", "0", "--priority-threshold", "50", "--bind-leases-to-process",
-                "--trace-scheduler"], base)
+                "--priority-reserved-slots", "0", "--priority-threshold", "50", "--trace-scheduler"], base)
             wait_until(socket.exists, [service], timeout=30)
             processes = {}
             for name, priority in (("low", 10), ("high", 100)):
@@ -227,7 +228,8 @@ def collect(args):
                 if result.get("status") != "ok":
                     raise ValueError(f"{name} numerical checks failed")
                 report[f"{name}_result_sha256"] = sha256(output / folder / "result.json")
-            command = [str(args.build / "bin/glimmer_control_client"), "--socket", str(socket), "metrics"]
+            command = [str(args.build / "bin/glimmer_control_client"), "--execution", "--socket", str(socket),
+                       "metrics"]
             report["commands"].append({"role": "metrics", "argv": command, "environment": base})
             metrics = subprocess.run(command, env=base, capture_output=True, text=True, check=True, timeout=10)
             (output / "scheduler.metrics").write_text(metrics.stdout, encoding="utf-8")
