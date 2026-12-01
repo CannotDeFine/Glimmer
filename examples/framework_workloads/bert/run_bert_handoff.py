@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 
-from bert_contract import sha256, write_json
+from bert_contract import TRAINING_PROFILES, role_profile, sha256, write_json
 from bert_colocation_worker import make_trace, publish, trace_digest
 from run_bert_baseline import EXAMPLE, ROOT, SMOKE, environment, optimized_build, run_bounded
 from run_persistent_mlp_handoff import AUDIT_PREFIX, records, stop_process, wait_until
@@ -21,6 +21,15 @@ from verify_bert_handoff import HIGH_BOUNDARIES, validate_colocation, verify
 
 HIGH_RELEASE_TRIGGERS = ("live-first-tile", "large-prepare")
 HIGH_WORKLOADS = ("original", "periodic")
+DEFAULT_WORKER_BLOCKS = 320
+
+
+def worker_blocks(args):
+    """Return the owned SGEMM's resident worker blocks for both applications."""
+    blocks = getattr(args, "worker_blocks", DEFAULT_WORKER_BLOCKS)
+    if type(blocks) is not int or not 1 <= blocks <= 65535:
+        raise ValueError("worker blocks must be in [1, 65535]")
+    return blocks
 
 
 def high_configuration(args):
@@ -58,6 +67,9 @@ def application_command(args, role, output, configuration):
         # On 8.0 the verifier compares the snapshot with the qualification's
         # solo cooperative run; the fixed native tolerance does not apply.
         command += ["--role", "training", "--snapshot"]
+    profile = getattr(args, "training_profile", "standard")
+    if role == "low" and profile != "standard":
+        command += ["--training-profile", profile]
     if args.worker and (role != "high" or getattr(args, "high_timeline_boundary", "runtime-markers") == "runtime-markers"):
         command.append("--profile-cuda")
     return command
@@ -78,6 +90,9 @@ def child_environment(args, priority, name, socket):
                GLIMMER_SCHEDULER_TENANT_ID=name, GLIMMER_SCHEDULER_CONTROL_SOCKET=str(socket),
                GLIMMER_TRACE_KERNEL_LAUNCHES="1", GLIMMER_TRACE_LAUNCH_TIMINGS="1")
     env["GLIMMER_CONTROL_TRANSPORT"] = args.control_transport
+    # Fewer workers lengthen each owned launch; the oracle still requires the
+    # solo cooperative result bit for bit.
+    env["GLIMMER_PERSISTENT_WORKER_BLOCKS"] = str(worker_blocks(args))
     return env
 
 
@@ -156,7 +171,9 @@ def collect(args):
     report = {"status": "failed", "diagnostic_only": True, "preemption_acceptance": False,
               "performance_acceptance": False, "commands": [],
               "high_timeline_boundary": getattr(args, "high_timeline_boundary", "runtime-markers"),
-              "high_release_trigger": getattr(args, "high_release_trigger", "live-first-tile")}
+              "high_release_trigger": getattr(args, "high_release_trigger", "live-first-tile"),
+              "worker_blocks": getattr(args, "worker_blocks", DEFAULT_WORKER_BLOCKS),
+              "training_profile": getattr(args, "training_profile", "standard")}
     try:
         report.update(high_configuration(args))
         if report["high_timeline_boundary"] not in HIGH_BOUNDARIES:
@@ -271,6 +288,8 @@ def profile_command(args, nsys, output):
             "--high-period-ms", str(getattr(args, "high_period_ms", 100)),
             *(["--qualification", str(args.qualification)]
               if getattr(args, "qualification", None) is not None else []),
+            "--worker-blocks", str(worker_blocks(args)),
+            "--training-profile", getattr(args, "training_profile", "standard"),
             "--output", str(output / "application")]
 
 
@@ -285,6 +304,13 @@ def require_device_oracle(args):
     _, model = device_identity(gpu)
     if (model == "A100") != (getattr(args, "qualification", None) is not None):
         raise ValueError("--qualification is required on an A100 and not accepted on a V100")
+    # On an A100 the standard profile's launches end before the inference's
+    # first request, so the handoff defaults to the heavy training profile.
+    if getattr(args, "training_profile", None) is None:
+        args.training_profile = "heavy" if model == "A100" else "standard"
+    reference = json.loads((args.reference / "result.json").read_text())
+    if reference.get("profile") != role_profile("training", args.training_profile):
+        raise ValueError(f"the native reference is not a {args.training_profile} training profile")
     return model
 
 
@@ -293,7 +319,8 @@ def run(args):
     report = {"status": "failed", "diagnostic_only": True, "performance_acceptance": False}
     try:
         optimized_build(args.build)
-        require_device_oracle(args)
+        report["gpu_model"] = require_device_oracle(args)
+        report["training_profile"] = args.training_profile
         nsys = shutil.which(args.nsys)
         if not nsys:
             raise RuntimeError("Nsight Systems is required for independent physical proof")
@@ -336,6 +363,10 @@ def main():
     parser.add_argument("--high-workload", choices=HIGH_WORKLOADS, default="original")
     parser.add_argument("--high-requests", type=int, default=20, help="periodic diagnostic requests, at most 100")
     parser.add_argument("--high-period-ms", type=int, default=100, help="periodic diagnostic arrival period")
+    parser.add_argument("--training-profile", choices=TRAINING_PROFILES,
+                        help="low training profile (default: heavy on an A100, standard on a V100)")
+    parser.add_argument("--worker-blocks", type=int, default=DEFAULT_WORKER_BLOCKS,
+                        help="diagnostic owned SGEMM resident worker blocks for both applications")
     parser.add_argument("--qualification", type=pathlib.Path,
                         help="passing A100 qualification against the same reference (required on 8.0)")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)

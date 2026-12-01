@@ -22,6 +22,19 @@ DATA_REVISION = "240e165ab706d95bd4323653bb92421f446208cf"
 SEED = 817
 PROFILE = {"training": {"batch_size": 2, "sequence_length": 384},
            "inference": {"batch_size": 1, "sequence_length": 128}}
+# Opt-in training profiles. "heavy" doubles the training tokens so that each
+# owned GEMM launch outlasts the inference's host lead-in on faster GPUs.
+TRAINING_PROFILES = {"standard": PROFILE["training"],
+                     "heavy": {"batch_size": 4, "sequence_length": 384}}
+
+
+def role_profile(role, training_profile="standard"):
+    """Return the fixed profile of one role; only training has selectable profiles."""
+    if role == "training" and training_profile in TRAINING_PROFILES:
+        return TRAINING_PROFILES[training_profile]
+    if role in PROFILE and role != "training" and training_profile == "standard":
+        return PROFILE[role]
+    raise ValueError("unknown role or training profile")
 ASSETS = {
     **{name: f"https://huggingface.co/{MODEL_ID}/resolve/{MODEL_REVISION}/{name}"
        for name in ("config.json", "vocab.txt", "tokenizer_config.json", "model.safetensors")},

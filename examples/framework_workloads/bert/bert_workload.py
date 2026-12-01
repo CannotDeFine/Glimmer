@@ -12,12 +12,13 @@ import json
 import pathlib
 import time
 
-from bert_contract import (PROFILE, SEED, answer_tokens, configure_cache, sha256, squad_examples,
+from bert_contract import (PROFILE, SEED, TRAINING_PROFILES, answer_tokens, configure_cache, role_profile,
+                           sha256, squad_examples,
                            summarize, validate_assets, wait_for_start, write_json)
 
 
-def make_batch(torch, tokenizer, assets, role):
-    profile = PROFILE[role]
+def make_batch(torch, tokenizer, assets, role, profile=None):
+    profile = profile or PROFILE[role]
     dataset = assets / ("train-v1.1.json" if role == "training" else "dev-v1.1.json")
     selected = squad_examples(json.loads(dataset.read_text(encoding="utf-8")), profile["batch_size"])
     rows = []
@@ -75,7 +76,8 @@ def snapshot(torch, model, outputs, training):
 
 def run(arguments):
     arguments.output.mkdir(parents=True, exist_ok=False)
-    report = {"status": "failed", "role": arguments.role, "profile": PROFILE[arguments.role],
+    profile = role_profile(arguments.role, getattr(arguments, "training_profile", "standard"))
+    report = {"status": "failed", "role": arguments.role, "profile": profile,
               "seed": SEED, "dtype": "float32", "engine": "pytorch", "attention": "eager",
               "warmup": arguments.warmup, "iterations": arguments.iterations,
               "instrumented": arguments.profile_cuda or arguments.snapshot or bool(arguments.reference),
@@ -101,7 +103,7 @@ def run(arguments):
         model.train(training)
         optimizer = (torch.optim.AdamW(model.parameters(), lr=5e-5, eps=1e-8,
                                      weight_decay=0.0, foreach=False) if training else None)
-        inputs, features = make_batch(torch, tokenizer, arguments.assets, arguments.role)
+        inputs, features = make_batch(torch, tokenizer, arguments.assets, arguments.role, profile)
         report.update(assets=manifest, inputs=features,
                       parameter_count=sum(value.numel() for value in model.parameters()),
                       environment={"torch": torch.__version__, "cuda": torch.version.cuda,
@@ -154,7 +156,7 @@ def run(arguments):
             torch.save(numerical, arguments.output / "snapshot.pt")
             report["snapshot_sha256"] = sha256(arguments.output / "snapshot.pt")
         report.update(status="ok", validation="finite outputs" if numerical is None else "finite tensor inventory",
-                      samples_ns=samples, timing=summarize(samples, end - begin, PROFILE[arguments.role]["batch_size"]),
+                      samples_ns=samples, timing=summarize(samples, end - begin, profile["batch_size"]),
                       timing_scope="solo closed-loop step including H2D, framework work and GPU completion; no request queue",
                       peak_allocated_bytes=torch.cuda.max_memory_allocated(),
                       measured_begin_ns=begin, measured_end_ns=end)
@@ -179,10 +181,13 @@ def main():
     parser.add_argument("--profile-cuda", action="store_true")
     parser.add_argument("--ready-file", type=pathlib.Path)
     parser.add_argument("--start-file", type=pathlib.Path)
+    parser.add_argument("--training-profile", choices=TRAINING_PROFILES, default="standard")
     arguments = parser.parse_args()
     if (arguments.warmup < 0 or arguments.iterations <= 0
-            or bool(arguments.ready_file) != bool(arguments.start_file)):
-        parser.error("require nonnegative warmup, positive iterations and paired ready/start files")
+            or bool(arguments.ready_file) != bool(arguments.start_file)
+            or (arguments.role != "training" and arguments.training_profile != "standard")):
+        parser.error("require nonnegative warmup, positive iterations, paired ready/start files "
+                     "and a training role for a non-standard training profile")
     return run(arguments)
 
 

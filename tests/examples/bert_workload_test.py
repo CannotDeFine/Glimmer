@@ -226,6 +226,52 @@ class BertContractTest(unittest.TestCase):
                 "parameters": {"worst_ratio": parameter, "out_of_tolerance_elements": elements,
                                "max_relative_l2": max_l2, "median_relative_l2": median_l2}}
 
+    def test_heavy_training_profile_is_opt_in_and_training_only(self):
+        self.assertEqual(contract.role_profile("training"), contract.PROFILE["training"])
+        self.assertEqual(contract.role_profile("training", "heavy"), {"batch_size": 4, "sequence_length": 384})
+        self.assertEqual(contract.role_profile("inference"), contract.PROFILE["inference"])
+        for role, profile in (("inference", "heavy"), ("training", "unknown"), ("unknown", "standard")):
+            with self.subTest(role=role, profile=profile), self.assertRaises(ValueError):
+                contract.role_profile(role, profile)
+        heavy = dict(self.qualification_result(), profile=contract.role_profile("training", "heavy"),
+                     timing=contract.summarize([1, 2], 4, 4))
+        baseline.validate_result(heavy, "training", 2, "heavy")
+        with self.assertRaises(ValueError):
+            baseline.validate_result(heavy, "training", 2)
+        args = argparse.Namespace(python=pathlib.Path("/python"), assets=pathlib.Path("/assets"),
+                                  reference=pathlib.Path("/reference"), training_profile="heavy")
+        command = qualification.command(args, "training", pathlib.Path("/out"))
+        self.assertEqual(command[command.index("--training-profile") + 1], "heavy")
+        args.training_profile = "standard"
+        self.assertNotIn("--training-profile", qualification.command(args, "training", pathlib.Path("/out")))
+
+    def test_heavy_profile_is_rejected_for_inference_and_mismatched_references(self):
+        argv = ["bert_workload.py", "--assets", "/assets", "--output", "/output", "--role", "inference",
+                "--training-profile", "heavy"]
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stderr(io.StringIO()), \
+                mock.patch.object(workload, "run") as run, self.assertRaises(SystemExit):
+            workload.main()
+        run.assert_not_called()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            (root / "reference").mkdir()
+            (root / "reference/snapshot.pt").write_bytes(b"x")
+            (root / "reference/result.json").write_text(json.dumps(dict(
+                status="ok", role="training", profile=contract.PROFILE["training"], warmup=1,
+                iterations=2, snapshot_sha256=contract.sha256(root / "reference/snapshot.pt"))))
+            args = argparse.Namespace(output=root / "qualification", build=root, assets=root, export=root,
+                                      reference=root / "reference", python=root / "python",
+                                      training_profile="heavy", timeout=1)
+            with mock.patch.object(qualification, "optimized_build", return_value={}), \
+                    mock.patch.object(qualification, "validate_assets", return_value={}), \
+                    mock.patch.object(qualification, "validate_export"), \
+                    mock.patch.object(qualification, "collect") as collect, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(qualification.run(args), 1)
+            collect.assert_not_called()
+            report = json.loads((args.output / "qualification.json").read_text())
+            self.assertIn("identity-bound native training reference", report["error"])
+
     def test_training_variance_criterion_keeps_loss_and_gradients_strict(self):
         # Each control deviates on a different logit tensor; the bound is their maximum.
         controls = [self.comparison_statistics(start=15.4, end=0.3, parameter=11.3, elements=225,

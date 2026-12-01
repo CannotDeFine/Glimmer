@@ -396,19 +396,60 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(command[command.index("--qualification") + 1], "/qualification")
         args.qualification = None
         self.assertNotIn("--qualification", runner.profile_command(args, "/nsys", pathlib.Path("/profile")))
-        for gpu, qualification, accepted in (
-                ("GPU-a, NVIDIA A100 80GB PCIe, 560.35.05", pathlib.Path("/q"), True),
-                ("GPU-a, NVIDIA A100 80GB PCIe, 560.35.05", None, False),
-                ("GPU-b, Tesla V100-PCIE-16GB, 560.35.05", None, True),
-                ("GPU-b, Tesla V100-PCIE-16GB, 560.35.05", pathlib.Path("/q"), False)):
-            args.qualification = qualification
-            with self.subTest(gpu=gpu, qualification=qualification), \
-                    mock.patch.object(runner.subprocess, "run", return_value=mock.Mock(stdout=gpu + "\n")):
-                if accepted:
-                    runner.require_device_oracle(args)
-                else:
-                    with self.assertRaises(ValueError):
+        a100, v100 = "GPU-a, NVIDIA A100 80GB PCIe, 560.35.05", "GPU-b, Tesla V100-PCIE-16GB, 560.35.05"
+        with tempfile.TemporaryDirectory() as directory:
+            references = {}
+            for profile in ("standard", "heavy"):
+                references[profile] = pathlib.Path(directory) / profile
+                references[profile].mkdir()
+                write_json(references[profile] / "result.json",
+                           {"profile": runner.role_profile("training", profile)})
+            # Without an explicit profile, an A100 selects heavy and a V100 standard.
+            for gpu, qualification, explicit, reference, expected in (
+                    (a100, pathlib.Path("/q"), None, "heavy", "heavy"),
+                    (a100, pathlib.Path("/q"), "standard", "standard", "standard"),
+                    (a100, pathlib.Path("/q"), None, "standard", None),
+                    (a100, None, None, "heavy", None),
+                    (v100, None, None, "standard", "standard"),
+                    (v100, None, None, "heavy", None),
+                    (v100, pathlib.Path("/q"), None, "standard", None)):
+                args.qualification, args.training_profile = qualification, explicit
+                args.reference = references[reference]
+                with self.subTest(gpu=gpu, qualification=qualification, explicit=explicit,
+                                  reference=reference), \
+                        mock.patch.object(runner.subprocess, "run", return_value=mock.Mock(stdout=gpu + "\n")):
+                    if expected:
                         runner.require_device_oracle(args)
+                        self.assertEqual(args.training_profile, expected)
+                    else:
+                        with self.assertRaises(ValueError):
+                            runner.require_device_oracle(args)
+
+    def test_worker_blocks_reach_both_applications_and_the_profiled_worker(self):
+        args = self.arguments(pathlib.Path("/output"))
+        self.assertEqual(runner.child_environment(args, 10, "low", "/socket")
+                         ["GLIMMER_PERSISTENT_WORKER_BLOCKS"], "320")
+        args.worker_blocks = 160
+        for role, priority in (("low", 10), ("high", 100)):
+            self.assertEqual(runner.child_environment(args, priority, role, "/socket")
+                             ["GLIMMER_PERSISTENT_WORKER_BLOCKS"], "160")
+        command = runner.profile_command(args, "/nsys", pathlib.Path("/profile"))
+        self.assertEqual(command[command.index("--worker-blocks") + 1], "160")
+        for blocks in (0, 65536, True, "160"):
+            args.worker_blocks = blocks
+            with self.subTest(blocks=blocks), self.assertRaises(ValueError):
+                runner.child_environment(args, 10, "low", "/socket")
+
+    def test_heavy_training_profile_reaches_only_the_low_application(self):
+        args = self.arguments(pathlib.Path("/output"))
+        configuration = runner.high_configuration(args)
+        self.assertNotIn("--training-profile", runner.application_command(args, "low", args.output, configuration))
+        args.training_profile = "heavy"
+        low = runner.application_command(args, "low", args.output, configuration)
+        self.assertEqual(low[low.index("--training-profile") + 1], "heavy")
+        self.assertNotIn("--training-profile", runner.application_command(args, "high", args.output, configuration))
+        command = runner.profile_command(args, "/nsys", pathlib.Path("/profile"))
+        self.assertEqual(command[command.index("--training-profile") + 1], "heavy")
 
     def test_onnx_inventory_is_measured_per_gpu_model(self):
         self.assertEqual(verify.high_inventory("Tesla V100-PCIE-16GB"),

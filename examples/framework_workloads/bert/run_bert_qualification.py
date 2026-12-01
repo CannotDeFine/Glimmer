@@ -7,7 +7,7 @@ import pathlib
 import subprocess
 import time
 
-from bert_contract import PROFILE, SEED, sha256, validate_assets, write_json
+from bert_contract import SEED, TRAINING_PROFILES, role_profile, sha256, validate_assets, write_json
 from onnx_bert_workload import validate_export
 from run_bert_baseline import EXAMPLE, ROOT, SMOKE, environment, optimized_build, validate_result
 from run_bert_colocation import check_gpu
@@ -48,8 +48,8 @@ def validate_snapshot(result, folder, reference):
         raise ValueError("snapshot training result does not match the native reference identity")
 
 
-def validate_control(result, mode, role, log, snapshot=False):
-    validate_result(result, role, 2)
+def validate_control(result, mode, role, log, snapshot=False, training_profile="standard"):
+    validate_result(result, role, 2, training_profile)
     if result.get("warmup") != 1 or result.get("seed") != SEED or result.get("dtype") != "float32":
         raise ValueError("the fixed application configuration changed")
     counts = {name: log.count(f"[glimmer] {name} accepted=1") for name in SELECTIONS}
@@ -85,8 +85,10 @@ def command(args, role, output, snapshot=False):
             "--output", str(output), "--warmup", "1", "--iterations", "2"]
     if role != "training":
         return argv + ["--export", str(args.export)]
-    return argv + ["--role", role] + (["--snapshot"] if snapshot
-                                      else ["--reference", str(args.reference)])
+    profile = getattr(args, "training_profile", "standard")
+    return (argv + ["--role", role]
+            + (["--training-profile", profile] if profile != "standard" else [])
+            + (["--snapshot"] if snapshot else ["--reference", str(args.reference)]))
 
 
 def uses_snapshot(args, mode, role):
@@ -149,7 +151,8 @@ def collect(args, mode, role, folder):
         result_path = folder / "application/result.json"
         result = json.loads(result_path.read_text())
         report["actual_blas_selections"] = validate_control(
-            result, mode, role, (folder / "application.log").read_text(), snapshot)
+            result, mode, role, (folder / "application.log").read_text(), snapshot,
+            getattr(args, "training_profile", "standard"))
         if snapshot:
             validate_snapshot(result, folder / "application", args.reference_result)
         if (result.get("environment", {}).get("device_uuid", "").removeprefix("GPU-")
@@ -201,14 +204,15 @@ def run(args):
     report = {"status": "failed", "controls": [], "diagnostic_only": True,
               "provider": "retained application-owned 16x16 PTX SGEMM; not standalone CUTLASS",
               "full_card_acceptance": False, "performance_acceptance": False,
-              "preemption_acceptance": False, "persistent_worker_blocks": 320}
+              "preemption_acceptance": False, "persistent_worker_blocks": 320,
+              "training_profile": getattr(args, "training_profile", "standard")}
     try:
         report["build_configuration"] = optimized_build(args.build)
         assets = validate_assets(args.assets)
         validate_export(args.export, assets)
         reference = args.reference_result = json.loads((args.reference / "result.json").read_text())
         if (reference.get("status") != "ok" or reference.get("role") != "training"
-                or reference.get("profile") != PROFILE["training"]
+                or reference.get("profile") != role_profile("training", getattr(args, "training_profile", "standard"))
                 or reference.get("warmup") != 1 or reference.get("iterations") != 2
                 or reference.get("snapshot_sha256") != sha256(args.reference / "snapshot.pt")):
             raise ValueError("a complete identity-bound native training reference is required")
@@ -269,6 +273,7 @@ def main():
     parser.add_argument("--build", type=pathlib.Path, default=ROOT / "build/cuda-perf")
     parser.add_argument("--python", type=pathlib.Path, default=SMOKE / ".venv/bin/python")
     parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--training-profile", choices=TRAINING_PROFILES, default="standard")
     args = parser.parse_args()
     if not 1 <= args.timeout <= 600:
         parser.error("timeout must be in [1, 600] seconds per control")

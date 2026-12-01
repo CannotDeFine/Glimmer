@@ -8,7 +8,7 @@ import pathlib
 import subprocess
 import sys
 
-from bert_contract import PROFILE, sha256, summarize, write_json
+from bert_contract import PROFILE, role_profile, sha256, summarize, write_json
 
 EXAMPLE = pathlib.Path(__file__).resolve().parent
 ROOT = EXAMPLE.parents[2]
@@ -37,16 +37,17 @@ def environment(mode, build):
     return result
 
 
-def validate_result(result, role, iterations):
+def validate_result(result, role, iterations, training_profile="standard"):
+    profile = role_profile(role, training_profile if role == "training" else "standard")
     if (result.get("status") != "ok" or result.get("role") != role
-            or result.get("profile") != PROFILE[role] or result.get("iterations") != iterations
+            or result.get("profile") != profile or result.get("iterations") != iterations
             or len(result.get("samples_ns", [])) != iterations
             or result.get("timing", {}).get("samples") != iterations
             or result.get("preemption_acceptance") is not False
             or result.get("performance_acceptance") is not False):
         raise ValueError("incomplete or mismatched BERT baseline evidence")
     expected = summarize(result["samples_ns"], result["measured_end_ns"] - result["measured_begin_ns"],
-                         PROFILE[role]["batch_size"])
+                         profile["batch_size"])
     if result["timing"] != expected:
         raise ValueError("timing summary does not match raw samples and interval")
 
