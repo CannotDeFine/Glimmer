@@ -1,6 +1,7 @@
 #include "persistent_sgemm.h"
 
 #include <cmath>
+#include <cstdint>
 #include <limits>
 
 namespace glimmer::interceptor {
@@ -216,16 +217,20 @@ std::optional<PersistentSgemmLayout> persistent_sgemm_layout(
                                     problem.transpose_b == 1 &&
                                     ((problem.rows == 4096 && problem.columns == 1024) ||
                                      (problem.rows == 1024 && problem.columns == 4096));
+    // BERT-base tokens per step: the standard (2x384) and heavy (4x384) profiles.
+    const auto is_bert_tokens = [](std::uint32_t tokens) {
+        return tokens == 768 || tokens == 1536;
+    };
     const bool is_bert_input_gradient =
-        problem.transpose_a == 0 && problem.transpose_b == 0 && problem.columns == 768 &&
+        problem.transpose_a == 0 && problem.transpose_b == 0 && is_bert_tokens(problem.columns) &&
         ((problem.rows == 768 && (problem.depth == 768 || problem.depth == 3072)) ||
          (problem.rows == 3072 && problem.depth == 768));
     const bool is_bert_weight_gradient =
-        problem.transpose_a == 0 && problem.transpose_b == 1 && problem.depth == 768 &&
+        problem.transpose_a == 0 && problem.transpose_b == 1 && is_bert_tokens(problem.depth) &&
         ((problem.rows == 768 && (problem.columns == 768 || problem.columns == 3072)) ||
          (problem.rows == 3072 && problem.columns == 768));
     const bool is_bert_forward_shape =
-        problem.columns == 768 &&
+        is_bert_tokens(problem.columns) &&
         ((problem.rows == 768 && (problem.depth == 768 || problem.depth == 3072)) ||
          (problem.rows == 3072 && problem.depth == 768));
     const bool is_forward =
@@ -256,6 +261,7 @@ std::optional<PersistentSgemmLayout> persistent_sgemm_layout(
     }
     // Match the qualified profile's split-K arithmetic without exposing
     // partial tiles to retreat or allocating vendor-style reduction scratch.
+    // Only the standard profile's 768-token shapes were qualified that way.
     auto reduction_depth = problem.depth;
     if (problem.rows == 768 && problem.columns == 768) {
         if (is_forward && problem.depth == 768) reduction_depth = 128;

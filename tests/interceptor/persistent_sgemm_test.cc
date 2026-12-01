@@ -16,7 +16,7 @@ bool require(bool condition, const char* message) {
 }  // namespace
 
 int main() {
-    const std::array<PersistentSgemmProblem, 14> problems{{
+    const std::array<PersistentSgemmProblem, 23> problems{{
         {4096, 32, 1024, 4096, 1024, 4096, 0},
         {4096, 1024, 32, 4096, 1024, 4096, 1},
         {1024, 4096, 32, 1024, 4096, 1024, 1},
@@ -31,6 +31,16 @@ int main() {
         {768, 768, 768, 768, 768, 768, 0, 1.0F, 0.0F, 1},
         {3072, 768, 768, 768, 768, 3072, 0, 1.0F, 0.0F, 1},
         {768, 768, 3072, 3072, 3072, 768, 0, 1.0F, 0.0F, 1},
+        // Heavy BERT profile: 1536 tokens, full-depth reduction.
+        {768, 1536, 768, 768, 768, 768, 0},
+        {3072, 1536, 768, 3072, 768, 3072, 0},
+        {768, 1536, 3072, 768, 3072, 768, 0},
+        {768, 768, 1536, 768, 768, 768, 1},
+        {3072, 768, 1536, 3072, 768, 3072, 1},
+        {768, 3072, 1536, 768, 3072, 768, 1},
+        {768, 1536, 768, 768, 768, 768, 0, 1.0F, 0.0F, 1},
+        {3072, 1536, 768, 768, 768, 3072, 0, 1.0F, 0.0F, 1},
+        {768, 1536, 3072, 3072, 3072, 768, 0, 1.0F, 0.0F, 1},
     }};
     for (const auto& problem : problems) {
         const auto layout = persistent_sgemm_layout(problem);
@@ -135,7 +145,10 @@ int main() {
                 return EXIT_FAILURE;
         }
     }
-    for (const auto& problem : std::array<PersistentSgemmProblem, 7>{{
+    for (const auto& problem : std::array<PersistentSgemmProblem, 10>{{
+             {768, 1024, 768, 768, 768, 768, 0},
+             {768, 768, 1024, 768, 768, 768, 1},
+             {768, 3072, 768, 768, 768, 768, 0, 1.0F, 0.0F, 1},
              {768, 3072, 768, 768, 768, 768, 0},
              {768, 768, 3072, 768, 768, 768, 1},
              {3072, 3072, 768, 3072, 3072, 3072, 1},
