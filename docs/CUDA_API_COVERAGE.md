@@ -87,12 +87,16 @@ participation and performance were not measured for BERT.
 
 In the BERT priority handoff on that A100, the low-priority training stopped
 partway through owned SGEMM launches and resumed after native ONNX kernels ran.
-Its final tensors were bitwise identical to a solo cooperative run. The
-handoff verifier still rejects the run. Its proof needs a high-priority request
-that arrives after a low-priority launch has started computing. On the A100,
-the 9216-tile launch that releases the inference ends about 6.3 ms later, just
-before the inference's first request. Every observed stop followed a request
-that arrived while the next low-priority launch was still starting.
+Its final tensors were bitwise identical to a solo cooperative run. With the
+diagnostic periodic inference option (20 requests, `--high-workload periodic
+--high-timeline-boundary fixed-inventory`), the handoff verifier passed on a
+profiled, diagnostic-only run: a request that arrived after a running launch had
+computed its first tile stopped that launch at tile 6792 of 9216, and native
+ONNX kernels ran before it resumed. This makes no performance or whole-device
+claim. With the default single inference run, the verifier rejects the run.
+The 9216-tile launch that releases the inference ends about 6.3 ms later, just
+before the inference's first request, so its stops follow requests that
+arrived while the next launch was still starting.
 
 The private CUTLASS GEMM provider has one image for compute capability 7.0 and
 one for 8.0; every other device is rejected. Both use strict FP32 or FP16 SIMT

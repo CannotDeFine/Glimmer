@@ -187,6 +187,12 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual((len(low), len(high)), (2, 646))
             self.assertEqual(high[0]["grid"], 647)
             self.assertEqual(high[0]["shape"], (1, 1, 1, 1, 1, 1))
+        # A device inventory passed to the timeline replaces the V100 pin.
+        count = verify.HIGH_KERNELS_PER_REQUEST
+        low, high = verify.read_timeline(self.database, 101, 102, "fixed-inventory", 2, (count, expected))
+        self.assertEqual((len(low), len(high)), (2, 646))
+        with self.assertRaises(ValueError):
+            verify.read_timeline(self.database, 101, 102, "fixed-inventory", 2, (count, "0" * 64))
         with self.assertRaises(ValueError):
             verify.read_timeline(self.database, 101, 102, "unknown")
 
@@ -405,11 +411,24 @@ class RunnerTest(unittest.TestCase):
                         runner.require_device_oracle(args)
 
     def test_onnx_inventory_is_measured_per_gpu_model(self):
-        self.assertEqual(verify.high_kernels_per_request("Tesla V100-PCIE-16GB"), 323)
-        self.assertEqual(verify.high_kernels_per_request("NVIDIA A100 80GB PCIe"), 322)
+        self.assertEqual(verify.high_inventory("Tesla V100-PCIE-16GB"),
+                         (323, verify.HIGH_REQUEST_SHA256))
+        count, fingerprint = verify.high_inventory("NVIDIA A100 80GB PCIe")
+        self.assertEqual(count, 322)
+        self.assertNotEqual(fingerprint, verify.HIGH_REQUEST_SHA256)
         for device in ("NVIDIA A10", "NVIDIA H100 PCIe", "", None):
             with self.subTest(device=device), self.assertRaises(ValueError):
-                verify.high_kernels_per_request(device)
+                verify.high_inventory(device)
+        # A fixed inventory is checked against the selected device's own count and fingerprint.
+        rows = [dict(device=0, process=1, context=1, stream=1, api_thread=1, start=2 * index,
+                     end=2 * index + 1, api_start=2 * index, api_end=2 * index, name="native_gather",
+                     shape=(1, 1, 1, 1, 1, 1)) for index in range(4 * 3)]
+        signature = [["native_gather", 1, 1, 1, 1, 1, 1]] * 3
+        digest = hashlib.sha256(json.dumps(signature, separators=(",", ":")).encode()).hexdigest()
+        self.assertEqual(verify.fixed_inference_work(rows, [], 2, (3, digest)), rows[6:])
+        for inventory in ((3, "0" * 64), (4, digest)):
+            with self.subTest(inventory=inventory), self.assertRaises(ValueError):
+                verify.fixed_inference_work(rows, [], 2, inventory)
 
     def test_a100_oracle_requires_a_passing_same_reference_qualification(self):
         with tempfile.TemporaryDirectory() as directory:

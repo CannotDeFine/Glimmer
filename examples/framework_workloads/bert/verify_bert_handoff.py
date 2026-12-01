@@ -19,35 +19,46 @@ from measurements import validate_scheduler_metrics
 
 OWNED = "glimmer_persistent_sgemm"
 HIGH_BOUNDARIES = ("runtime-markers", "fixed-inventory")
-# Pinned to the V100 inventory that HIGH_REQUEST_SHA256 fingerprints.
 HIGH_KERNELS_PER_REQUEST = 323
-# ONNX Runtime CUDA kernels per unchanged BERT request, measured per GPU model.
-DEVICE_HIGH_KERNELS = {"V100": HIGH_KERNELS_PER_REQUEST, "A100": 322}
 HIGH_REQUEST_SHA256 = "545ccb3c163199adf65ae60e7644205f3a42149fc3b72bedec658e1173ab6501"
+# ONNX Runtime CUDA kernel count and name/geometry/order fingerprint of one
+# unchanged BERT request, measured per GPU model. Each depends on the ONNX
+# Runtime, CUDA and driver versions too. The A100 entry came from all four
+# passes of one Nsight trace of an A100 80GB PCIe handoff (onnxruntime-gpu
+# 1.20.2, PyTorch 2.12.1+cu126, driver 560.35.05; timeline sha256 cd1b0abc874c
+# 7a75e9d14d0f5e696aaed33c6ba3795c52bd1f11b5e82448563f), which shared one
+# fingerprint. A later run with 22 passes matched it.
+DEVICE_HIGH_INVENTORY = {
+    "V100": (HIGH_KERNELS_PER_REQUEST, HIGH_REQUEST_SHA256),
+    "A100": (322, "455c7352b2449572bb94465461e00af8dfa376b4e5513278e9686baf8ebedc5a"),
+}
 
 
-def high_kernels_per_request(device):
-    """Return the measured ONNX request inventory for one CUDA device name."""
+def high_inventory(device):
+    """Return the measured ONNX request kernel count and fingerprint for one CUDA device name."""
     words = device.replace("-", " ").split() if isinstance(device, str) else []
-    models = [name for name in DEVICE_HIGH_KERNELS if name in words]
+    models = [name for name in DEVICE_HIGH_INVENTORY if name in words]
     if len(models) != 1:
         raise ValueError("no measured ONNX kernel inventory for this GPU")
-    return DEVICE_HIGH_KERNELS[models[0]]
+    return DEVICE_HIGH_INVENTORY[models[0]]
 
 
-def fixed_inference_work(kernels, markers, requests=2):
+def fixed_inference_work(kernels, markers, requests=2, inventory=None):
     """Select measured requests only after validating every fixed application pass."""
+    # verify() always passes the device's inventory; the V100 pin is the
+    # default only for direct callers such as tests.
+    per_request, fingerprint = inventory or (HIGH_KERNELS_PER_REQUEST, HIGH_REQUEST_SHA256)
     if (type(requests) is not int or not 1 <= requests <= 100 or markers
-            or len(kernels) != (requests + 2) * HIGH_KERNELS_PER_REQUEST):
+            or len(kernels) != (requests + 2) * per_request):
         raise ValueError("fixed inference boundary needs all declared full passes and no high markers")
     if (len({(row["device"], row["process"], row["context"], row["stream"], row["api_thread"])
              for row in kernels}) != 1
             or any(left["end"] > right["start"] or left["api_end"] > right["api_start"]
                    for left, right in zip(kernels, kernels[1:]))):
         raise ValueError("fixed inference inventory is not one serial issuing stream")
-    for begin in range(0, len(kernels), HIGH_KERNELS_PER_REQUEST):
+    for begin in range(0, len(kernels), per_request):
         signature = []
-        for row in kernels[begin:begin + HIGH_KERNELS_PER_REQUEST]:
+        for row in kernels[begin:begin + per_request]:
             shape = row.get("shape", ())
             if (len(shape) != 6 or any(type(value) is not int or value <= 0 for value in shape)
                     or not isinstance(row["name"], str) or not row["name"]
@@ -55,12 +66,13 @@ def fixed_inference_work(kernels, markers, requests=2):
                 raise ValueError("fixed inference inventory has invalid native work or geometry")
             signature.append([row["name"], *shape])
         actual = hashlib.sha256(json.dumps(signature, separators=(",", ":")).encode()).hexdigest()
-        if actual != HIGH_REQUEST_SHA256:
+        if actual != fingerprint:
             raise ValueError("fixed inference request name/geometry/order fingerprint differs")
-    return kernels[2 * HIGH_KERNELS_PER_REQUEST:]
+    return kernels[2 * per_request:]
 
 
-def read_timeline(database, low_pid, high_pid, high_boundary="runtime-markers", high_requests=2):
+def read_timeline(database, low_pid, high_pid, high_boundary="runtime-markers", high_requests=2,
+                  inventory=None):
     """Use Nsight's serialized process identities; never align host/GPU clocks."""
     if high_boundary not in HIGH_BOUNDARIES:
         raise ValueError("unknown high inference boundary")
@@ -125,7 +137,7 @@ def read_timeline(database, low_pid, high_pid, high_boundary="runtime-markers", 
                       "FROM CUPTI_ACTIVITY_KIND_KERNEL WHERE globalPid=?", (high_id,))}
         for item in high:
             item["shape"] = shapes[(item["context"], item["grid"])]
-        high = fixed_inference_work(high, markers, high_requests)
+        high = fixed_inference_work(high, markers, high_requests, inventory)
         if not low:
             raise ValueError("missing owned low GPU execution")
         return low, high
@@ -326,9 +338,8 @@ def verify(directory, timeline, reference, qualification=None):
     high_requests = declared_high_requests(manifest)
     folder = "inference" if manifest.get("high_workload") == "periodic" else "high"
     device = json.loads((directory / folder / "result.json").read_text()).get("environment", {}).get("device")
-    per_request = high_kernels_per_request(device)
-    if boundary == "fixed-inventory" and per_request != HIGH_KERNELS_PER_REQUEST:
-        raise ValueError("the fixed inference fingerprint is pinned to the V100 inventory")
+    inventory = high_inventory(device)
+    per_request = inventory[0]
     if boundary == "fixed-inventory" and manifest.get("high_workload", "original") == "original":
         high_result = json.loads((directory / "high/result.json").read_text())
         if (high_result.get("warmup") != 1 or high_result.get("iterations") != 2
@@ -336,7 +347,7 @@ def verify(directory, timeline, reference, qualification=None):
             raise ValueError("fixed high inventory needs the unchanged unmarked one-warmup/two-request CLI")
     with closing(sqlite3.connect(timeline.resolve().as_uri() + "?mode=ro", uri=True)) as database:
         low_gpu, high_gpu = read_timeline(database, manifest["low_ready"]["pid"], manifest["high_ready"]["pid"],
-                                         boundary, high_requests)
+                                         boundary, high_requests, inventory)
     if len(high_gpu) != high_requests * per_request:
         raise ValueError("declared measured ONNX kernel inventory differs")
     proof = physical_handoff(low_text, high_text, low_gpu, high_gpu,
