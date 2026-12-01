@@ -41,13 +41,13 @@ struct CudaCooperativePool::Implementation {
         : context(native_context),
           dispatch(std::move(native_dispatch)),
           audit_block_capacity(audit_capacity),
-          host_stride(audit_capacity <= 16384
+          host_stride(audit_capacity <= kMaxCooperativeAuditBlocks
                           ? (sizeof(HostSlot) + audit_capacity * sizeof(std::uint32_t) + 15) / 16 *
                                 16
                           : 0),
           occupied(capacity, false) {
         if (!context || capacity == 0 || capacity > 65536 || !dispatch.context_get_current ||
-            audit_capacity > 16384 || (audit_capacity && capacity > 1024) ||
+            audit_capacity > kMaxCooperativeAuditBlocks || (audit_capacity && capacity > 1024) ||
             !dispatch.allocate_device || !dispatch.free_device || !dispatch.allocate_host ||
             !dispatch.free_host || !dispatch.map_host || !dispatch.copy_device_to_host ||
             !dispatch.accounting_owner) {

@@ -174,6 +174,19 @@ void ownership_and_progress() {
                 pool->initialize() == CUDA_ERROR_INVALID_VALUE,
             "explicit release must be checked and close the pool permanently");
 }
+void audit_capacity_limit() {
+    // The heavy BERT profile audits 18432 tiles in one launch.
+    static_cast<void>(CudaCooperativePool(kContext, dispatch(), 1, kMaxCooperativeAuditBlocks));
+    require(kMaxCooperativeAuditBlocks >= 18432, "audit capacity must cover the heavy BERT launch");
+    bool rejected = false;
+    try {
+        static_cast<void>(
+            CudaCooperativePool(kContext, dispatch(), 1, kMaxCooperativeAuditBlocks + 1));
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "audit capacity above the limit must be rejected");
+}
 void audited_progress() {
     auto pool = std::make_shared<CudaCooperativePool>(kContext, dispatch(), 1, 8);
     require(pool->initialize() == CUDA_SUCCESS, "initialize audit pool");
@@ -420,6 +433,7 @@ void unproven_destruction_quarantines() {
 int main() {
     try {
         ownership_and_progress();
+        audit_capacity_limit();
         audited_progress();
         rejection_and_reuse();
         partial_initialization_and_free();

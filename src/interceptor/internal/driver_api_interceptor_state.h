@@ -467,12 +467,14 @@ inline void initialize_launch_scheduler(InterceptorState& state) noexcept {
                 state.cooperative_router = std::make_unique<DriverCooperativeRouter>(
                     state.driver, options, state.trace_kernel_launches, state.trace_launch_timings,
                     configuration.extent, configuration.projections,
-                    state.persistent_audit ? 16384 : 0, state.should_owner_pump_control);
+                    state.persistent_audit ? kMaxCooperativeAuditBlocks : 0,
+                    state.should_owner_pump_control);
             } else {
                 state.cooperative_router = std::make_unique<DriverCooperativeRouter>(
                     state.driver, options, state.trace_kernel_launches, state.trace_launch_timings,
                     std::optional<control::NativeEpochExtent>{},
-                    CudaNativeEpochProjectionOverrides{}, state.persistent_audit ? 16384 : 0,
+                    CudaNativeEpochProjectionOverrides{},
+                    state.persistent_audit ? kMaxCooperativeAuditBlocks : 0,
                     state.should_owner_pump_control);
             }
             state.launch_scheduler_ready = true;

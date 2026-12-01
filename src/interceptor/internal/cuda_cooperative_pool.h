@@ -44,6 +44,12 @@ struct PreparedCooperativeKernel {
     std::shared_ptr<CudaCooperativeContinuation> continuation;
 };
 
+// Largest audited launch: the heavy BERT profile's 3072x1536 output has 18432
+// 16x16 tiles. Each slot's mapped host stride grows by four bytes per tile, so
+// an audited pool of 1024 slots pins about 128 MiB of mapped host memory (64 MiB
+// at the previous 16384). Only GLIMMER_PERSISTENT_AUDIT=1 creates an audited pool.
+inline constexpr std::size_t kMaxCooperativeAuditBlocks = 32768;
+
 // Shared ownership is required. Initialization/release are externally serialized
 // context-owner boundaries, never queue callbacks. Prepare is metadata-only and
 // externally serialized; lease destruction may occur on the CUDA owner thread.
